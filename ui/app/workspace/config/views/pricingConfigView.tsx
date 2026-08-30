@@ -1,3 +1,4 @@
+import PageTitle from "@/components/pageTitle";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -10,6 +11,7 @@ import { toast } from "sonner";
 interface PricingFormData {
 	pricing_datasheet_url: string;
 	pricing_sync_interval_hours: number;
+	model_parameters_url: string;
 }
 
 export default function PricingConfigView() {
@@ -29,6 +31,7 @@ export default function PricingConfigView() {
 		defaultValues: {
 			pricing_datasheet_url: "",
 			pricing_sync_interval_hours: 24,
+			model_parameters_url: "",
 		},
 	});
 
@@ -39,6 +42,7 @@ export default function PricingConfigView() {
 			reset({
 				pricing_datasheet_url: config.pricing_url || "",
 				pricing_sync_interval_hours: Math.round(config.pricing_sync_interval / 3600) || 24,
+				model_parameters_url: config.model_parameters_url || "",
 			});
 		}
 	}, [config, bifrostConfig, reset]);
@@ -47,7 +51,12 @@ export default function PricingConfigView() {
 		if (!config || !isDirty) return false;
 		const serverUrl = config.pricing_url || "";
 		const serverInterval = Math.round(config.pricing_sync_interval / 3600);
-		return formValues.pricing_datasheet_url !== serverUrl || formValues.pricing_sync_interval_hours !== serverInterval;
+		const serverModelParamsUrl = config.model_parameters_url || "";
+		return (
+			formValues.pricing_datasheet_url !== serverUrl ||
+			formValues.pricing_sync_interval_hours !== serverInterval ||
+			formValues.model_parameters_url !== serverModelParamsUrl
+		);
 	}, [config, formValues, isDirty]);
 
 	const onSubmit = async (data: PricingFormData) => {
@@ -59,6 +68,7 @@ export default function PricingConfigView() {
 					id: bifrostConfig?.framework_config.id || 0,
 					pricing_url: data.pricing_datasheet_url,
 					pricing_sync_interval: data.pricing_sync_interval_hours * 3600,
+					model_parameters_url: data.model_parameters_url,
 				},
 			}).unwrap();
 			toast.success("Pricing configuration updated successfully.");
@@ -71,7 +81,7 @@ export default function PricingConfigView() {
 	const handleForceSync = async () => {
 		try {
 			await forcePricingSync().unwrap();
-			toast.success("Pricing sync triggered successfully.");
+			toast.success("Pricing synced successfully.");
 		} catch (error) {
 			toast.error(getErrorMessage(error));
 		}
@@ -80,10 +90,7 @@ export default function PricingConfigView() {
 	return (
 		<div className="mx-auto w-full max-w-7xl space-y-4" data-testid="pricing-config-view">
 			<form onSubmit={handleSubmit(onSubmit)} className="space-y-4">
-				<div>
-					<h2 className="text-lg font-semibold tracking-tight">Pricing Configuration</h2>
-					<p className="text-muted-foreground text-sm">Configure custom pricing datasheet and sync intervals.</p>
-				</div>
+				<PageTitle title="Pricing Configuration">Configure custom pricing datasheet and sync intervals.</PageTitle>
 
 				<div className="space-y-4">
 					{/* Pricing Datasheet URL */}
@@ -112,6 +119,34 @@ export default function PricingConfigView() {
 							className={errors.pricing_datasheet_url ? "border-destructive" : ""}
 						/>
 						{errors.pricing_datasheet_url && <p className="text-destructive text-sm">{errors.pricing_datasheet_url.message}</p>}
+					</div>
+
+					{/* Model Parameters URL */}
+					<div className="space-y-2 rounded-sm border p-4">
+						<div className="space-y-0.5">
+							<Label htmlFor="model-parameters-url">Model Parameters URL</Label>
+							<p className="text-muted-foreground text-sm">URL to a custom model parameters datasheet. Leave empty to use default.</p>
+						</div>
+						<Input
+							id="model-parameters-url"
+							type="text"
+							placeholder="https://example.com/model-parameters.json"
+							data-testid="model-parameters-url-input"
+							{...register("model_parameters_url", {
+								pattern: {
+									value: /^(https?:\/\/)?((localhost|(\d{1,3}\.){3}\d{1,3})(:\d+)?|([\da-z\.-]+)\.([a-z\.]{2,6}))([\/\w \.-]*)*\/?$/,
+									message: "Please enter a valid URL.",
+								},
+								validate: {
+									checkIfHttp: (value) => {
+										if (!value) return true;
+										return value.startsWith("http://") || value.startsWith("https://") || "URL must start with http:// or https://";
+									},
+								},
+							})}
+							className={errors.model_parameters_url ? "border-destructive" : ""}
+						/>
+						{errors.model_parameters_url && <p className="text-destructive text-sm">{errors.model_parameters_url.message}</p>}
 					</div>
 
 					{/* Pricing Sync Interval */}

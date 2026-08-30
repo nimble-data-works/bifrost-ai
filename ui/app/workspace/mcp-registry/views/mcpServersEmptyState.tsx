@@ -1,6 +1,6 @@
 import { Button } from "@/components/ui/button";
-import { Server } from "lucide-react";
-import { ArrowUpRight } from "lucide-react";
+import { Link } from "@tanstack/react-router";
+import { ArrowUpRight, Boxes, Server } from "lucide-react";
 
 const MCP_SERVERS_DOCS_URL = "https://docs.getbifrost.ai/features/mcp/overview";
 
@@ -17,7 +17,7 @@ export function MCPServersEmptyState({ onAddClick, canCreate = true }: MCPServer
 			</div>
 			<div className="flex flex-col gap-1">
 				<h1 className="text-muted-foreground text-xl font-medium">MCP servers connect tools and context to the gateway</h1>
-				<div className="text-muted-foreground mx-auto mt-2 max-w-[600px] text-sm font-normal">
+				<div className="text-muted-foreground mx-auto mt-2 w-full max-w-[600px] text-sm font-normal">
 					Add MCP servers to expose tools and resources to the MCP Tools endpoint. Configure connection type, auth, and which tools to
 					enable.
 				</div>
@@ -34,6 +34,12 @@ export function MCPServersEmptyState({ onAddClick, canCreate = true }: MCPServer
 					</Button>
 					<Button aria-label="Add your first MCP server" onClick={onAddClick} disabled={!canCreate} data-testid="create-mcp-client-btn">
 						Add MCP Server
+					</Button>
+					<Button asChild aria-label="Browse the MCP server library" data-testid="mcp-library-empty-link-btn">
+						<Link to="/workspace/mcp-registry/library">
+							<Boxes className="h-4 w-4" />
+							Browse Library
+						</Link>
 					</Button>
 				</div>
 			</div>

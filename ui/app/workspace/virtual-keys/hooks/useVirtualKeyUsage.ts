@@ -1,8 +1,9 @@
 import { Budget, RateLimit, VirtualKey } from "@/lib/types/governance";
-import { UserAccessProfile } from "@enterprise/lib/types/accessProfile";
-import { User } from "@enterprise/lib/types/user";
+import { getEffectiveBudgetLimit } from "@/lib/utils/governance";
 import { useGetUserAccessProfilesQuery } from "@enterprise/lib/store/apis/accessProfileApi";
 import { useGetVirtualKeyUsersQuery } from "@enterprise/lib/store/apis/virtualKeyUsersApi";
+import { UserAccessProfile } from "@enterprise/lib/types/accessProfile";
+import { User } from "@enterprise/lib/types/user";
 
 /**
  * When a VK is attached to users via an access profile, the governance plugin tracks usage on the
@@ -38,19 +39,26 @@ export function useVirtualKeyUsage(vk: VirtualKey | null | undefined): {
 	// Only treat the VK as AP-managed when an AP explicitly lists this VK in its virtual_key_ids.
 	// No fallback to "first active" / "first AP" — that misattributed budgets in multi-AP setups.
 	const managingProfile = vk ? userAPs.find((p) => p.virtual_key_ids?.includes(vk.id)) : undefined;
-	const isManagedByProfile = managingProfile !== undefined;
+	// The server-computed flag is the source of truth for "is this managed" — it does not
+	// depend on the RBAC-gated access-profile call. managingProfile still resolves the profile
+	// name/actions when the caller can view access profiles; without that permission the VK is
+	// still known to be managed (lock + notice), just without the profile name.
+	const isManagedByProfile = (vk?.is_access_profile_managed ?? false) || managingProfile !== undefined;
 
 	const displayBudgets: Budget[] | undefined = managingProfile
-		? (managingProfile.budget_lines ?? []).map((line) => ({
+		? (managingProfile.budgets ?? []).map((line) => ({
 				id: line.id,
 				max_limit: line.max_limit,
 				reset_duration: line.reset_duration,
 				current_usage: line.current_usage,
 				last_reset: line.last_reset,
+				override_amount: line.override_amount,
+				override_mode: line.override_mode,
+				override_cycles_remaining: line.override_cycles_remaining,
 			}))
 		: vk?.budgets;
 
-	const apRL = managingProfile?.rate_limits;
+	const apRL = managingProfile?.rate_limit;
 	const hasApRateLimit = !!(apRL && (apRL.token_max_limit != null || apRL.request_max_limit != null));
 	// When profile-managed, never fall back to raw VK rate limits (that would contradict the
 	// locked edit/delete UX). If the profile has no rate limit, displayRateLimit is undefined.
@@ -71,7 +79,7 @@ export function useVirtualKeyUsage(vk: VirtualKey | null | undefined): {
 		: vk?.rate_limit;
 
 	const isExhausted =
-		(displayBudgets?.some((b) => b.current_usage >= b.max_limit) ?? false) ||
+		(displayBudgets?.some((b) => b.current_usage >= getEffectiveBudgetLimit(b)) ?? false) ||
 		(displayRateLimit?.token_current_usage != null &&
 			displayRateLimit?.token_max_limit != null &&
 			displayRateLimit.token_current_usage >= displayRateLimit.token_max_limit) ||

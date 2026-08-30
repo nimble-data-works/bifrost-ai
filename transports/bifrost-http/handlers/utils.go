@@ -5,13 +5,127 @@ package handlers
 import (
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
 	"regexp"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/bytedance/sonic"
+	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/transports/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
+
+// startTransportSpan opens a nil-safe "transport" internal span for edge
+// (de)serialization: parsing the client request body in, marshalling the response
+// out. The tracer is placed on the request context by TracingMiddleware and the
+// span nests under the root http.request span. Both returns are nil when no trace
+// is active; EndSpan is nil-safe, so callers guard only on the tracer. The name marks
+// the transport phase ("request-unmarshal" for inbound parse, "response-marshal" for
+// outbound serialization); spans sharing a name aggregate into a single bucket.
+func startTransportSpan(ctx *fasthttp.RequestCtx, name string) (schemas.Tracer, schemas.SpanHandle) {
+	t, ok := ctx.UserValue(schemas.BifrostContextKeyTracer).(schemas.Tracer)
+	if !ok || t == nil {
+		return nil, nil
+	}
+	_, h := t.StartSpanID(ctx, name, schemas.SpanKindInternal)
+	return t, h
+}
+
+// transportPluginSpanName is the span name for an HTTP transport hook. The
+// plugin.<name>.<phase> shape lets the overhead breakdown collapse it into the same
+// plugin.<name> bucket as that plugin's core LLM hooks.
+func transportPluginSpanName(pluginName, phase string) string {
+	return "plugin." + pluginName + "." + phase
+}
+
+// startTransportPluginSpan opens a nil-safe SpanKindPlugin span for an HTTP transport
+// hook, reading the tracer off the request context. Used on the synchronous paths
+// (pre-hook, inline post-hook) where the fasthttp ctx is still live. Returns a nil
+// handle when no trace is active; EndSpan is nil-safe.
+func startTransportPluginSpan(ctx *fasthttp.RequestCtx, pluginName, phase string) (schemas.Tracer, schemas.SpanHandle) {
+	t, ok := ctx.UserValue(schemas.BifrostContextKeyTracer).(schemas.Tracer)
+	if !ok || t == nil {
+		return nil, nil
+	}
+	_, h := t.StartSpanID(ctx, transportPluginSpanName(pluginName, phase), schemas.SpanKindPlugin)
+	return t, h
+}
+
+// endTransportPluginSpan closes a transport-hook span, recording the hook's error.
+func endTransportPluginSpan(t schemas.Tracer, h schemas.SpanHandle, err error) {
+	if t == nil {
+		return
+	}
+	if err != nil {
+		t.EndSpan(h, schemas.SpanStatusError, err.Error())
+	} else {
+		t.EndSpan(h, schemas.SpanStatusOk, "")
+	}
+}
+
+// TimedMiddleware wraps an inference auth/routing middleware so its own work — the
+// time it spends before handing off — is recorded as a middleware.<name> overhead
+// span instead of hiding in the "core" bucket. The span ends the instant the wrapped
+// middleware invokes next (so the whole downstream request is excluded), or when it
+// short-circuits without calling next. Named middleware.<name> so the breakdown groups
+// these into a single "Middleware" category with a per-middleware drill-down. Applied
+// at the middleware-composition site; the wrapped middleware's body is untouched.
+func TimedMiddleware(name string, mw schemas.BifrostHTTPMiddleware) schemas.BifrostHTTPMiddleware {
+	return func(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+		return func(ctx *fasthttp.RequestCtx) {
+			t, ok := ctx.UserValue(schemas.BifrostContextKeyTracer).(schemas.Tracer)
+			if !ok || t == nil {
+				// No trace on this request: run the middleware untimed.
+				mw(next)(ctx)
+				return
+			}
+			_, h := t.StartSpanID(ctx, "middleware."+name, schemas.SpanKindInternal)
+			ended := false
+			endOnce := func() {
+				if !ended {
+					ended = true
+					t.EndSpan(h, schemas.SpanStatusOk, "")
+				}
+			}
+			// End the span the moment the middleware hands off, so downstream time is
+			// excluded; endOnce below covers the short-circuit (no-next) path.
+			timedNext := func(c *fasthttp.RequestCtx) {
+				endOnce()
+				next(c)
+			}
+			mw(timedNext)(ctx)
+			endOnce()
+		}
+	}
+}
+
+// ResolvePeriod converts a relative period string ("1h","6h","24h","7d","30d") to concrete
+// start/end time pointers computed from the current server time. Returns nil, nil for
+// unrecognised values. When used in filter parsing, period takes precedence over any explicit
+// start_time/end_time query parameters so every poll always covers the intended window.
+func ResolvePeriod(period string) (start, end *time.Time) {
+	now := time.Now().UTC()
+	var from time.Time
+	switch period {
+	case "1h":
+		from = now.Add(-time.Hour)
+	case "6h":
+		from = now.Add(-6 * time.Hour)
+	case "24h":
+		from = now.Add(-24 * time.Hour)
+	case "7d":
+		from = now.AddDate(0, 0, -7)
+	case "30d":
+		from = now.AddDate(0, 0, -30)
+	default:
+		return nil, nil
+	}
+	return &from, &now
+}
 
 // pluginDisabledKey is a dedicated context key type for marking a plugin as disabled
 // rather than removed. Using a named type instead of a raw string follows Go best practices.
@@ -27,23 +141,55 @@ type badRequestError struct{ err error }
 func (e *badRequestError) Error() string { return e.err.Error() }
 func (e *badRequestError) Unwrap() error { return e.err }
 
-// SendJSON sends a JSON response with 200 OK status
-func SendJSON(ctx *fasthttp.RequestCtx, data interface{}) {
-	ctx.SetContentType("application/json")
-	if err := json.NewEncoder(ctx).Encode(data); err != nil {
-		logger.Warn(fmt.Sprintf("Failed to encode JSON response: %v", err))
-		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to encode response: %v", err))
+// IsUniqueConstraintError reports whether err looks like a DB unique-constraint violation.
+func IsUniqueConstraintError(err error, identifiers ...string) bool {
+	if err == nil {
+		return false
 	}
+	msg := strings.ToLower(err.Error())
+	hasUniqueSignal := strings.Contains(msg, "unique constraint") ||
+		strings.Contains(msg, "unique index") ||
+		strings.Contains(msg, "unique_violation") ||
+		strings.Contains(msg, "duplicate key") ||
+		strings.Contains(msg, "duplicate entry") ||
+		strings.Contains(msg, "duplicated key")
+	if !hasUniqueSignal {
+		return false
+	}
+	if len(identifiers) == 0 {
+		return true
+	}
+	for _, identifier := range identifiers {
+		if strings.Contains(msg, strings.ToLower(identifier)) {
+			return true
+		}
+	}
+	return false
 }
 
-// SendJSONWithStatus sends a JSON response with a custom status code
+// SendJSON sends a JSON response with 200 OK status.
+func SendJSON(ctx *fasthttp.RequestCtx, data interface{}) {
+	ctx.SetContentType("application/json")
+	body, err := sonic.ConfigStd.Marshal(data)
+	if err != nil {
+		logger.Warn(fmt.Sprintf("Failed to encode JSON response: %v", err))
+		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to encode response: %v", err))
+		return
+	}
+	ctx.SetBody(append(body, '\n'))
+}
+
+// SendJSONWithStatus sends a JSON response with a custom status code.
 func SendJSONWithStatus(ctx *fasthttp.RequestCtx, data interface{}, statusCode int) {
 	ctx.SetContentType("application/json")
 	ctx.SetStatusCode(statusCode)
-	if err := json.NewEncoder(ctx).Encode(data); err != nil {
+	body, err := sonic.ConfigStd.Marshal(data)
+	if err != nil {
 		logger.Warn(fmt.Sprintf("Failed to encode JSON response: %v", err))
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to encode response: %v", err))
+		return
 	}
+	ctx.SetBody(append(body, '\n'))
 }
 
 // SendError sends a BifrostError response
@@ -60,13 +206,32 @@ func SendError(ctx *fasthttp.RequestCtx, statusCode int, message string) {
 
 // SendBifrostError sends a BifrostError response
 func SendBifrostError(ctx *fasthttp.RequestCtx, bifrostErr *schemas.BifrostError) {
+	bifrostErr = lib.SanitizeBifrostErrorForClient(bifrostErr)
+	if bifrostErr == nil {
+		SendError(ctx, fasthttp.StatusInternalServerError, lib.ClientSafeInternalErrorMessage)
+		return
+	}
+
 	if bifrostErr.StatusCode != nil {
 		ctx.SetStatusCode(*bifrostErr.StatusCode)
 	} else if !bifrostErr.IsBifrostError {
 		ctx.SetStatusCode(fasthttp.StatusBadRequest)
 	} else {
-		ctx.SetStatusCode(fasthttp.StatusInternalServerError)
+		if bifrostErr.Error != nil &&
+			(bifrostErr.Error.Message == bifrost.ProviderAutoResolveErrorMessage ||
+				bifrostErr.Error.Message == bifrost.ModelAutoResolveErrorMessage) {
+			ctx.SetStatusCode(fasthttp.StatusBadRequest)
+		} else {
+			ctx.SetStatusCode(fasthttp.StatusInternalServerError)
+		}
 	}
+
+	// Routed-identity headers from the error itself (provider/model/request-type +
+	// routing_info incl. is-fallback). Callers forward provider headers before this,
+	// so bifrost identity wins. No bifrostCtx here, so the ctx-only fallback-index /
+	// upstream-latency headers are omitted on native errors — the routing_info-*
+	// headers still carry which provider ran and whether a fallback fired.
+	lib.ApplyBifrostErrorResponseHeaders(ctx, nil, bifrostErr.ExtraFields)
 
 	ctx.SetContentType("application/json")
 	if encodeErr := json.NewEncoder(ctx).Encode(bifrostErr); encodeErr != nil {
@@ -137,18 +302,34 @@ func IsOriginAllowed(origin string, allowedOrigins []string) bool {
 	return false
 }
 
-// isLocalhostOrigin checks if the given origin is a localhost origin
+// isLocalhostOrigin checks if the given origin is a localhost origin.
+// Covers hostname "localhost" plus IPv4/IPv6 loopback and unspecified
+// literals (127.0.0.1, ::1, 0.0.0.0, ::), bracketed or not.
 func isLocalhostOrigin(origin string) bool {
-	return strings.HasPrefix(origin, "http://localhost:") ||
-		strings.HasPrefix(origin, "https://localhost:") ||
-		strings.HasPrefix(origin, "http://127.0.0.1:") ||
-		strings.HasPrefix(origin, "http://0.0.0.0:") ||
-		strings.HasPrefix(origin, "https://127.0.0.1:")
+	parsed, err := url.Parse(origin)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return false
+	}
+	host := parsed.Hostname() // unwraps IPv6 brackets
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && (ip.IsLoopback() || ip.IsUnspecified())
 }
+
+// wildcardRegexpCache caches compiled regexps for wildcard origin patterns.
+// The set of patterns is small (typically 1-5) and append-only, making sync.Map
+// ideal: lock-free reads on the hot path, no coordination with config reloads.
+var wildcardRegexpCache sync.Map // map[string]*regexp.Regexp
 
 // matchesWildcardPattern checks if an origin matches a wildcard pattern.
 // Supports patterns like *.example.com, https://*.example.com, or http://*.example.com
 func matchesWildcardPattern(origin string, pattern string) bool {
+	if v, ok := wildcardRegexpCache.Load(pattern); ok {
+		return v.(*regexp.Regexp).MatchString(origin)
+	}
+
 	// Convert wildcard pattern to regex pattern
 	// Escape special regex characters except *
 	regexPattern := regexp.QuoteMeta(pattern)
@@ -158,13 +339,13 @@ func matchesWildcardPattern(origin string, pattern string) bool {
 	// Anchor the pattern to match the entire origin
 	regexPattern = "^" + regexPattern + "$"
 
-	// Compile and test the regex
 	re, err := regexp.Compile(regexPattern)
 	if err != nil {
 		return false
 	}
 
-	return re.MatchString(origin)
+	actual, _ := wildcardRegexpCache.LoadOrStore(pattern, re)
+	return actual.(*regexp.Regexp).MatchString(origin)
 }
 
 // ParseModel parses a model string in the format "provider/model" or "provider/nested/model"

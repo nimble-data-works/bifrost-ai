@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"testing"
 
@@ -10,13 +11,13 @@ import (
 func TestNormalizeRealtimeClientSecretRequest(t *testing.T) {
 	t.Parallel()
 
-	body, model, bifrostErr := normalizeRealtimeClientSecretRequest(
+	body, model, bifrostErr := NormalizeRealtimeClientSecretRequest(
 		json.RawMessage(`{"model":"openai/gpt-4o-realtime-preview","voice":"alloy"}`),
 		schemas.OpenAI,
 		schemas.RealtimeSessionEndpointClientSecrets,
 	)
 	if bifrostErr != nil {
-		t.Fatalf("normalizeRealtimeClientSecretRequest() error = %v", bifrostErr)
+		t.Fatalf("NormalizeRealtimeClientSecretRequest() error = %v", bifrostErr)
 	}
 	if model != "gpt-4o-realtime-preview" {
 		t.Fatalf("model = %q, want %q", model, "gpt-4o-realtime-preview")
@@ -42,16 +43,195 @@ func TestNormalizeRealtimeClientSecretRequest(t *testing.T) {
 	}
 }
 
+func TestNormalizeRealtimeClientSecretRequestGATranscriptionSession(t *testing.T) {
+	t.Parallel()
+
+	body, model, bifrostErr := NormalizeRealtimeClientSecretRequest(
+		json.RawMessage(`{"session":{"type":"transcription","audio":{"input":{"transcription":{"model":"openai/gpt-4o-transcribe","language":"en"},"format":{"type":"audio/pcm","rate":24000}}}}}`),
+		schemas.OpenAI,
+		schemas.RealtimeSessionEndpointClientSecrets,
+	)
+	if bifrostErr != nil {
+		t.Fatalf("NormalizeRealtimeClientSecretRequest() error = %v", bifrostErr)
+	}
+	if model != "gpt-4o-transcribe" {
+		t.Fatalf("model = %q, want %q", model, "gpt-4o-transcribe")
+	}
+
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("failed to unmarshal normalized body: %v", err)
+	}
+
+	var session map[string]json.RawMessage
+	if err := json.Unmarshal(payload["session"], &session); err != nil {
+		t.Fatalf("failed to unmarshal session: %v", err)
+	}
+	if _, hasModel := session["model"]; hasModel {
+		t.Fatal("transcription-type session must not gain a top-level session.model field — not part of RealtimeTranscriptionSessionCreateRequestGA")
+	}
+	var sessionType string
+	if err := json.Unmarshal(session["type"], &sessionType); err != nil || sessionType != "transcription" {
+		t.Fatalf("session.type = %v, want %q", session["type"], "transcription")
+	}
+
+	var audio map[string]json.RawMessage
+	if err := json.Unmarshal(session["audio"], &audio); err != nil {
+		t.Fatalf("failed to unmarshal session.audio: %v", err)
+	}
+	var input map[string]json.RawMessage
+	if err := json.Unmarshal(audio["input"], &input); err != nil {
+		t.Fatalf("failed to unmarshal session.audio.input: %v", err)
+	}
+	var transcription map[string]any
+	if err := json.Unmarshal(input["transcription"], &transcription); err != nil {
+		t.Fatalf("failed to unmarshal session.audio.input.transcription: %v", err)
+	}
+	if transcription["model"] != "gpt-4o-transcribe" {
+		t.Fatalf("session.audio.input.transcription.model = %v, want %q (provider prefix must be stripped)", transcription["model"], "gpt-4o-transcribe")
+	}
+	if transcription["language"] != "en" {
+		t.Fatalf("session.audio.input.transcription.language = %v, want %q (sibling fields must survive)", transcription["language"], "en")
+	}
+	if _, hasFormat := input["format"]; !hasFormat {
+		t.Fatal("session.audio.input.format must survive normalization")
+	}
+}
+
+func TestNormalizeRealtimeClientSecretRequestGATranscriptionSessionNoExplicitType(t *testing.T) {
+	t.Parallel()
+
+	body, model, bifrostErr := NormalizeRealtimeClientSecretRequest(
+		json.RawMessage(`{"session":{"audio":{"input":{"transcription":{"model":"openai/whisper-1"}}}}}`),
+		schemas.OpenAI,
+		schemas.RealtimeSessionEndpointClientSecrets,
+	)
+	if bifrostErr != nil {
+		t.Fatalf("NormalizeRealtimeClientSecretRequest() error = %v", bifrostErr)
+	}
+	if model != "whisper-1" {
+		t.Fatalf("model = %q, want %q", model, "whisper-1")
+	}
+
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("failed to unmarshal normalized body: %v", err)
+	}
+	var session map[string]json.RawMessage
+	if err := json.Unmarshal(payload["session"], &session); err != nil {
+		t.Fatalf("failed to unmarshal session: %v", err)
+	}
+	var sessionType string
+	if err := json.Unmarshal(session["type"], &sessionType); err != nil || sessionType != "transcription" {
+		t.Fatalf("session.type = %v, want %q (must be inferred and set even when the client omitted it)", session["type"], "transcription")
+	}
+	if _, hasModel := session["model"]; hasModel {
+		t.Fatal("transcription-type session must not gain a top-level session.model field")
+	}
+}
+
+// TestNormalizeRealtimeClientSecretRequestLegacyRootModelWithTranscriptionSibling
+// is a regression test for a codex-review-caught bug: a full realtime
+// session using the legacy top-level "model" field, with live input-audio
+// transcription enabled as a sibling feature, must keep its real
+// conversational model and must not be reclassified as a transcription-only
+// session.
+func TestNormalizeRealtimeClientSecretRequestLegacyRootModelWithTranscriptionSibling(t *testing.T) {
+	t.Parallel()
+
+	body, model, bifrostErr := NormalizeRealtimeClientSecretRequest(
+		json.RawMessage(`{"model":"openai/gpt-4o-realtime-preview","session":{"audio":{"input":{"transcription":{"model":"openai/whisper-1"}}}}}`),
+		schemas.OpenAI,
+		schemas.RealtimeSessionEndpointClientSecrets,
+	)
+	if bifrostErr != nil {
+		t.Fatalf("NormalizeRealtimeClientSecretRequest() error = %v", bifrostErr)
+	}
+	if model != "gpt-4o-realtime-preview" {
+		t.Fatalf("model = %q, want %q (the real conversational model, not the transcription sibling's)", model, "gpt-4o-realtime-preview")
+	}
+
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("failed to unmarshal normalized body: %v", err)
+	}
+	var session map[string]json.RawMessage
+	if err := json.Unmarshal(payload["session"], &session); err != nil {
+		t.Fatalf("failed to unmarshal session: %v", err)
+	}
+	var sessionModel string
+	if err := json.Unmarshal(session["model"], &sessionModel); err != nil || sessionModel != "gpt-4o-realtime-preview" {
+		t.Fatalf("session.model = %v, want %q", session["model"], "gpt-4o-realtime-preview")
+	}
+	var sessionType string
+	if err := json.Unmarshal(session["type"], &sessionType); err != nil || sessionType != "realtime" {
+		t.Fatalf("session.type = %v, want %q (must not be reclassified as transcription)", session["type"], "realtime")
+	}
+	// The transcription sibling's model survives, with its provider prefix
+	// stripped by StripNestedModelPrefixes (existing behavior for all nested
+	// model fields in a full session, unrelated to which model is used for
+	// routing) — it's a different model than the routing one, just no longer
+	// carrying a Bifrost-style provider prefix upstream wouldn't understand.
+	var audio map[string]json.RawMessage
+	if err := json.Unmarshal(session["audio"], &audio); err != nil {
+		t.Fatalf("failed to unmarshal session.audio: %v", err)
+	}
+	var input map[string]json.RawMessage
+	if err := json.Unmarshal(audio["input"], &input); err != nil {
+		t.Fatalf("failed to unmarshal session.audio.input: %v", err)
+	}
+	var transcription map[string]any
+	if err := json.Unmarshal(input["transcription"], &transcription); err != nil {
+		t.Fatalf("failed to unmarshal session.audio.input.transcription: %v", err)
+	}
+	if transcription["model"] != "whisper-1" {
+		t.Fatalf("session.audio.input.transcription.model = %v, want %q (sibling config survives, prefix stripped, unrelated to routing)", transcription["model"], "whisper-1")
+	}
+}
+
+// TestNormalizeRealtimeClientSecretRequestTranscriptionTypeDropsStaleSessionModel
+// is a regression test for a codex-review-caught bug: when a permissive
+// client sends both session.type=="transcription" AND a stray top-level
+// session.model, the transcription branch must delete it rather than leave
+// an un-stripped, schema-invalid field in the wire body.
+func TestNormalizeRealtimeClientSecretRequestTranscriptionTypeDropsStaleSessionModel(t *testing.T) {
+	t.Parallel()
+
+	body, model, bifrostErr := NormalizeRealtimeClientSecretRequest(
+		json.RawMessage(`{"session":{"type":"transcription","model":"openai/gpt-4o-transcribe","audio":{"input":{"transcription":{}}}}}`),
+		schemas.OpenAI,
+		schemas.RealtimeSessionEndpointClientSecrets,
+	)
+	if bifrostErr != nil {
+		t.Fatalf("NormalizeRealtimeClientSecretRequest() error = %v", bifrostErr)
+	}
+	if model != "gpt-4o-transcribe" {
+		t.Fatalf("model = %q, want %q", model, "gpt-4o-transcribe")
+	}
+
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("failed to unmarshal normalized body: %v", err)
+	}
+	var session map[string]json.RawMessage
+	if err := json.Unmarshal(payload["session"], &session); err != nil {
+		t.Fatalf("failed to unmarshal session: %v", err)
+	}
+	if _, hasModel := session["model"]; hasModel {
+		t.Fatal("stray session.model must be deleted for a transcription-type session, not left un-stripped in the wire body")
+	}
+}
+
 func TestNormalizeRealtimeClientSecretRequestUsesDefaultProvider(t *testing.T) {
 	t.Parallel()
 
-	body, model, bifrostErr := normalizeRealtimeClientSecretRequest(
+	body, model, bifrostErr := NormalizeRealtimeClientSecretRequest(
 		json.RawMessage(`{"session":{"model":"gpt-4o-realtime-preview"}}`),
 		schemas.OpenAI,
 		schemas.RealtimeSessionEndpointClientSecrets,
 	)
 	if bifrostErr != nil {
-		t.Fatalf("normalizeRealtimeClientSecretRequest() error = %v", bifrostErr)
+		t.Fatalf("NormalizeRealtimeClientSecretRequest() error = %v", bifrostErr)
 	}
 	if model != "gpt-4o-realtime-preview" {
 		t.Fatalf("model = %q, want %q", model, "gpt-4o-realtime-preview")
@@ -77,13 +257,13 @@ func TestNormalizeRealtimeClientSecretRequestUsesDefaultProvider(t *testing.T) {
 func TestNormalizeRealtimeSessionsRequest(t *testing.T) {
 	t.Parallel()
 
-	body, model, bifrostErr := normalizeRealtimeClientSecretRequest(
+	body, model, bifrostErr := NormalizeRealtimeClientSecretRequest(
 		json.RawMessage(`{"session":{"model":"openai/gpt-4o-realtime-preview","voice":"alloy"}}`),
 		schemas.OpenAI,
 		schemas.RealtimeSessionEndpointSessions,
 	)
 	if bifrostErr != nil {
-		t.Fatalf("normalizeRealtimeClientSecretRequest() error = %v", bifrostErr)
+		t.Fatalf("NormalizeRealtimeClientSecretRequest() error = %v", bifrostErr)
 	}
 	if model != "gpt-4o-realtime-preview" {
 		t.Fatalf("model = %q, want %q", model, "gpt-4o-realtime-preview")
@@ -557,5 +737,51 @@ func TestToProviderRealtimeEventOmitsReadOnlySessionFieldsOnSessionUpdate(t *tes
 	}
 	if payload.Session["model"] != "gpt-realtime" {
 		t.Fatalf("session.model = %v, want gpt-realtime", payload.Session["model"])
+	}
+}
+
+func TestInputAudioBufferAppendRoundtrip(t *testing.T) {
+	t.Parallel()
+
+	// Simulate raw audio bytes and base64-encode them as OpenAI expects.
+	rawAudio := []byte("fake-pcm-audio-data-bytes")
+	b64Audio := base64.StdEncoding.EncodeToString(rawAudio)
+
+	clientEvent := map[string]interface{}{
+		"type":  "input_audio_buffer.append",
+		"audio": b64Audio,
+	}
+	clientJSON, err := json.Marshal(clientEvent)
+	if err != nil {
+		t.Fatalf("json.Marshal() error = %v", err)
+	}
+
+	// Step 1: Parse the client event (same path as wsrealtime.go).
+	bifrostEvent, err := schemas.ParseRealtimeEvent(clientJSON)
+	if err != nil {
+		t.Fatalf("ParseRealtimeEvent() error = %v", err)
+	}
+	if len(bifrostEvent.Audio) == 0 {
+		t.Fatal("bifrostEvent.Audio is empty after ParseRealtimeEvent")
+	}
+
+	// Step 2: Convert back to provider format.
+	provider := &OpenAIProvider{}
+	providerJSON, err := provider.ToProviderRealtimeEvent(bifrostEvent)
+	if err != nil {
+		t.Fatalf("ToProviderRealtimeEvent() error = %v", err)
+	}
+
+	// Step 3: Verify the output JSON contains the audio field with correct value.
+	var output map[string]interface{}
+	if err := json.Unmarshal(providerJSON, &output); err != nil {
+		t.Fatalf("json.Unmarshal() error = %v", err)
+	}
+	audioStr, ok := output["audio"].(string)
+	if !ok {
+		t.Fatalf("audio field missing or not a string in output: %s", string(providerJSON))
+	}
+	if audioStr != b64Audio {
+		t.Fatalf("audio = %q, want %q", audioStr, b64Audio)
 	}
 }

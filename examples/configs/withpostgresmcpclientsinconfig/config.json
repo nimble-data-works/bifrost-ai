@@ -1,7 +1,6 @@
 {
   "$schema": "https://www.getbifrost.ai/schema",
   "client": {
-    "allow_direct_keys": false,
     "allowed_origins": [
       "*"
     ],
@@ -57,7 +56,6 @@
     "auth_config": {
       "admin_password": "env.BIFROST_ADMIN_PASSWORD",
       "admin_username": "env.BIFROST_ADMIN_USERNAME",
-      "disable_auth_on_inference": true,
       "is_enabled": false
     },
     "virtual_keys": [

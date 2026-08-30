@@ -1,7 +1,6 @@
 {
   "$schema": "https://www.getbifrost.ai/schema",
   "client": {
-    "allow_direct_keys": false,
     "allowed_origins": [
       "*"
     ],
@@ -29,7 +28,6 @@
     "auth_config": {
       "admin_password": "env.BIFROST_ADMIN_PASSWORD",
       "admin_username": "env.BIFROST_ADMIN_USERNAME",
-      "disable_auth_on_inference": true,
       "is_enabled": false
     },
     "virtual_keys": [
@@ -135,7 +133,6 @@
         {
           "id": "key-azure-us-1-prod",
           "azure_key_config": {
-            "api_version": "2025-03-01-preview",
             "endpoint": "https://orca-prod-us-east-1.openai.azure.com/"
           },
           "models": [
@@ -154,7 +151,6 @@
         {
           "id": "key-azure-us-2-prod",
           "azure_key_config": {
-            "api_version": "2025-03-01-preview",
             "endpoint": "https://orca-prod-us-east-2.openai.azure.com/"
           },
           "models": [
@@ -173,7 +169,6 @@
         {
           "id": "key-azure-eu-1-prod",
           "azure_key_config": {
-            "api_version": "2025-03-01-preview",
             "endpoint": "https://orca-prod-eu-central-1.openai.azure.com/"
           },
           "models": [

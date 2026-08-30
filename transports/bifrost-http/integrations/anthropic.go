@@ -12,9 +12,9 @@ import (
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/providers/anthropic"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/tidwall/gjson"
 
 	"github.com/maximhq/bifrost/transports/bifrost-http/lib"
-	"github.com/tidwall/gjson"
 	"github.com/valyala/fasthttp"
 )
 
@@ -86,7 +86,8 @@ func createAnthropicMessagesRouteConfig(pathPrefix string, logger schemas.Logger
 				return nil, errors.New("invalid request type")
 			},
 			ResponsesResponseConverter: func(ctx *schemas.BifrostContext, resp *schemas.BifrostResponsesResponse) (interface{}, error) {
-				if isClaudeModel(resp.ExtraFields.OriginalModelRequested, resp.ExtraFields.ResolvedModelUsed, string(resp.ExtraFields.Provider)) {
+				soToolName, _ := ctx.Value(schemas.BifrostContextKeyStructuredOutputToolName).(string)
+				if soToolName == "" && isClaudeModel(ctx, resp.ExtraFields.OriginalModelRequested, resp.ExtraFields.ResolvedModelUsed, string(resp.ExtraFields.Provider)) {
 					if resp.ExtraFields.RawResponse != nil {
 						return resp.ExtraFields.RawResponse, nil
 					}
@@ -114,8 +115,22 @@ func createAnthropicMessagesRouteConfig(pathPrefix string, logger schemas.Logger
 			},
 			StreamConfig: &StreamConfig{
 				ResponsesStreamResponseConverter: func(ctx *schemas.BifrostContext, resp *schemas.BifrostResponsesStreamResponse) (string, interface{}, error) {
-					if shouldUsePassthrough(ctx, resp.ExtraFields.Provider, resp.ExtraFields.OriginalModelRequested, resp.ExtraFields.ResolvedModelUsed) {
-						if resp.ExtraFields.RawResponse != nil {
+					soToolName, _ := ctx.Value(schemas.BifrostContextKeyStructuredOutputToolName).(string)
+					if soToolName == "" && shouldUsePassthrough(ctx, resp.ExtraFields.Provider, resp.ExtraFields.OriginalModelRequested, resp.ExtraFields.ResolvedModelUsed) {
+						anthropic.SetResponsesStreamPassthrough(ctx)
+						// Skip passthrough for ContentPartAdded: it's a synthetic bifrost event whose
+						// RawResponse carries the parent content_block_start already emitted by OutputItemAdded.
+						// Passing through here would produce a duplicate content_block_start that causes
+						// the Anthropic SDK to error and drop all subsequent content_block_delta events.
+						//
+						// Also skip passthrough for frames the converter must renumber (see
+						// mustConvertInPassthrough): server tools (advisor, web_search, web_fetch,
+						// code_execution) expand one Responses item into several Anthropic content
+						// blocks, so forwarding their raw frames verbatim yields content_block indices
+						// the client never opened ("Content block not found" on strict clients).
+						if resp.ExtraFields.RawResponse != nil &&
+							resp.Type != schemas.ResponsesStreamResponseTypeContentPartAdded &&
+							!mustConvertInPassthrough(resp) {
 							raw, ok := resp.ExtraFields.RawResponse.(string)
 							if !ok {
 								return "", nil, fmt.Errorf("expected RawResponse string, got %T", resp.ExtraFields.RawResponse)
@@ -199,58 +214,23 @@ func hasFastModeBetaHeader(headers map[string][]string) bool {
 	return false
 }
 
-// filterVertexUnsupportedBetaHeaders removes beta headers that Vertex AI doesn't support.
-// Vertex AI doesn't support: structured-outputs, advanced-tool-use, prompt-caching-scope, mcp-client.
-func filterVertexUnsupportedBetaHeaders(headers map[string][]string) map[string][]string {
-	var betaHeaderKey string
-	var betaHeaders []string
-	var found bool
-	for k, v := range headers {
-		if strings.ToLower(k) == anthropic.AnthropicBetaHeader {
-			betaHeaderKey = k
-			betaHeaders = v
-			found = true
-			break
-		}
+// hasOutputConfigFormat reports whether the parsed request contains output_config.format
+func hasOutputConfigFormat(req any) bool {
+	r, ok := req.(*anthropic.AnthropicMessageRequest)
+	if !ok {
+		return false
 	}
-
-	if found {
-		var filteredBetas []string
-		for _, headerValue := range betaHeaders {
-			// Split comma-separated beta headers
-			for beta := range strings.SplitSeq(headerValue, ",") {
-				beta = strings.TrimSpace(beta)
-				if beta == "" {
-					continue
-				}
-				// Skip unsupported headers for Vertex.
-				// Use prefix matching so that future date bumps
-				// (e.g. structured-outputs-2025-12-15) are still caught.
-				if strings.HasPrefix(beta, anthropic.AnthropicAdvancedToolUseBetaHeaderPrefix) ||
-					strings.HasPrefix(beta, anthropic.AnthropicStructuredOutputsBetaHeaderPrefix) ||
-					strings.HasPrefix(beta, anthropic.AnthropicPromptCachingScopeBetaHeaderPrefix) ||
-					strings.HasPrefix(beta, anthropic.AnthropicMCPClientBetaHeaderPrefix) ||
-					strings.HasPrefix(beta, anthropic.AnthropicSkillsBetaHeaderPrefix) ||
-					strings.HasPrefix(beta, anthropic.AnthropicFastModeBetaHeaderPrefix) ||
-					strings.HasPrefix(beta, anthropic.AnthropicRedactThinkingBetaHeaderPrefix) {
-					continue
-				}
-				filteredBetas = append(filteredBetas, beta)
-			}
-		}
-		if len(filteredBetas) > 0 {
-			headers[betaHeaderKey] = []string{strings.Join(filteredBetas, ",")}
-		} else {
-			delete(headers, betaHeaderKey)
-		}
+	if r.OutputConfig != nil && len(r.OutputConfig.Format) > 0 {
+		return true
 	}
-
-	return headers
+	return len(r.OutputFormat) > 0
 }
 
 // extractPassthroughHeaders filters headers to only include those in the safe whitelist.
-// Header matching is case-insensitive.
-func extractPassthroughHeaders(allHeaders map[string][]string, provider schemas.ModelProvider) map[string][]string {
+// Header matching is case-insensitive. Provider-aware beta-header filtering happens
+// downstream at each provider's wire layer (e.g. anthropic.go, vertex.go), where
+// networkConfig.BetaHeaderOverrides is in scope.
+func extractPassthroughHeaders(allHeaders map[string][]string) map[string][]string {
 	filtered := make(map[string][]string)
 	for k, v := range allHeaders {
 		if passthroughSafeHeaders[strings.ToLower(k)] {
@@ -326,7 +306,7 @@ func hydrateAnthropicRequestFromLargePayloadMetadata(bifrostCtx *schemas.Bifrost
 // checkAnthropicPassthrough pre-callback checks if the request is for a claude model.
 // If it is, it attaches the raw request body for direct use by the provider.
 // It also checks for anthropic oauth headers and sets the bifrost context.
-func checkAnthropicPassthrough(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, req interface{}) error {
+func checkAnthropicPassthrough(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, req any) error {
 	hydrateAnthropicRequestFromLargePayloadMetadata(bifrostCtx, req)
 
 	var provider schemas.ModelProvider
@@ -335,39 +315,17 @@ func checkAnthropicPassthrough(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.Bif
 	switch r := req.(type) {
 	case *anthropic.AnthropicTextRequest:
 		provider, model = schemas.ParseModelString(r.Model, "")
-		// Check if model parameter explicitly has `anthropic/` prefix
-		if provider == schemas.Anthropic {
-			r.Model = model
-		}
 
 	case *anthropic.AnthropicMessageRequest:
 		provider, model = schemas.ParseModelString(r.Model, "")
-		// Check if model parameter explicitly has `anthropic/` prefix
-		if provider == schemas.Anthropic {
-			r.Model = model
-		}
 	}
 
 	headers := extractHeadersFromRequest(ctx)
-	if len(headers) > 0 {
-		// Check for User-Agent header (case-insensitive)
-		var userAgent []string
-		for key, value := range headers {
-			if strings.EqualFold(key, "user-agent") {
-				userAgent = value
-				break
-			}
-		}
-		if len(userAgent) > 0 {
-			// Check if it's claude code
-			if strings.Contains(userAgent[0], "claude-cli") {
-				bifrostCtx.SetValue(schemas.BifrostContextKeyUserAgent, "claude-cli")
-			}
-		}
-	}
+	schemas.ExtractAndSetUserAgentFromHeaders(headers, bifrostCtx)
 
 	// Check if anthropic oauth headers are present
 	if shouldUsePassthrough(bifrostCtx, provider, model, "") {
+		bifrostCtx.SetValue(schemas.BifrostContextKeyPassthroughOverridesPresent, true)
 		bifrostCtx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, true)
 		bifrostCtx.SetValue(schemas.BifrostContextKeySendBackRawResponse, true)
 		if !isAnthropicAPIKeyAuth(ctx) && (provider == schemas.Anthropic || provider == "") {
@@ -375,19 +333,23 @@ func checkAnthropicPassthrough(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.Bif
 			if !strings.HasPrefix(url, "/") {
 				url = "/" + url
 			}
-			bifrostCtx.SetValue(schemas.BifrostContextKeyExtraHeaders, headers)
+			bifrostCtx.SetValue(schemas.BifrostContextKeyPassthroughHeaders, headers)
 			bifrostCtx.SetValue(schemas.BifrostContextKeyURLPath, url)
 			// This key is also used in IsClaudeCodeMaxMode
 			// So if you are changing the behaviour of this key, make sure to change IsClaudeCodeMaxMode as well
 			bifrostCtx.SetValue(schemas.BifrostContextKeySkipKeySelection, true)
 		} else {
 			// API key flow: pass only whitelisted safe headers (like anthropic-beta for feature detection)
-			passthroughHeaders := extractPassthroughHeaders(headers, provider)
+			passthroughHeaders := extractPassthroughHeaders(headers)
 			if len(passthroughHeaders) > 0 {
 				bifrostCtx.SetValue(schemas.BifrostContextKeyExtraHeaders, passthroughHeaders)
 			}
 		}
 		if provider == schemas.Vertex && (hasPromptCachingScopeBetaHeader(headers) || hasFastModeBetaHeader(headers)) {
+			bifrostCtx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, false)
+			return nil
+		}
+		if (provider == schemas.Vertex || provider == schemas.BedrockMantle || provider == schemas.Azure) && hasOutputConfigFormat(req) {
 			bifrostCtx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, false)
 			return nil
 		}
@@ -397,14 +359,101 @@ func checkAnthropicPassthrough(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.Bif
 
 // shouldUsePassthrough checks if the request should be sent to the passthrough endpoint.
 func shouldUsePassthrough(ctx *schemas.BifrostContext, provider schemas.ModelProvider, model string, alias string) bool {
-	return anthropic.IsClaudeCodeRequest(ctx) && isClaudeModel(model, alias, string(provider))
+	return anthropic.IsClaudeCodeRequest(ctx) && isClaudeModel(ctx, model, alias, string(provider))
 }
 
-func isClaudeModel(model, alias, provider string) bool {
-	return (provider == string(schemas.Anthropic) ||
-		(provider == "" && (schemas.IsAnthropicModel(model) || schemas.IsAnthropicModel(alias)))) ||
-		(provider == string(schemas.Vertex) && (schemas.IsAnthropicModel(model) || schemas.IsAnthropicModel(alias))) ||
-		(provider == string(schemas.Azure) && (schemas.IsAnthropicModel(model) || schemas.IsAnthropicModel(alias)))
+// serverToolSynthesizesResultBlock reports whether an item's output_item.done
+// expands into a server_tool_use content_block_stop plus a synthesized
+// *_tool_result block (its own start+stop): advisor, web_search, web_fetch and
+// code_execution. For these the raw upstream result-block stop cannot be
+// forwarded verbatim — the client never saw a matching start — so the converter
+// must render the full sequence. Computer is excluded: it streams a single
+// content block and never synthesizes a result block.
+func serverToolSynthesizesResultBlock(item *schemas.ResponsesMessage) bool {
+	if item == nil || item.Type == nil {
+		return false
+	}
+	switch *item.Type {
+	case schemas.ResponsesMessageTypeAdvisorCall,
+		schemas.ResponsesMessageTypeWebSearchCall,
+		schemas.ResponsesMessageTypeWebFetchCall,
+		schemas.ResponsesMessageTypeCodeInterpreterCall:
+		return true
+	}
+	return false
+}
+
+// mustConvertInPassthrough reports whether a bifrost stream response must be
+// rendered via the normalized converter instead of forwarding its raw upstream
+// frame, even on the Anthropic passthrough path.
+//
+// Server tools (advisor, web_search, web_fetch, code_execution) map one Responses
+// item onto several Anthropic content blocks with re-numbered indices: the forward
+// converter swallows their intermediate frames (server_tool_use input delta/stop,
+// result-block start) and re-synthesizes the result block at output_item.done.
+// Forwarding the surviving raw frames verbatim therefore emits content_block_stop/
+// _delta for indices the client never opened, which strict clients (Claude Code)
+// reject with "API Error: Content block not found".
+//
+// Routing the following through the converter keeps its block-index allocation
+// authoritative and in lockstep with the surrounding raw frames:
+//   - every output_item.added runs the converter's allocator, so the block counter
+//     advances for each block in upstream order (server-tool starts otherwise took
+//     the raw path and desynced the counter);
+//   - server-tool output_item.done renders the server stop + synthesized result
+//     block start/stop at matching indices;
+//   - server-tool lifecycle events (no Anthropic equivalent) collapse to nothing,
+//     dropping the duplicate raw content_block frame they would otherwise carry.
+func mustConvertInPassthrough(resp *schemas.BifrostResponsesStreamResponse) bool {
+	switch resp.Type {
+	case schemas.ResponsesStreamResponseTypeOutputItemAdded:
+		return true
+	case schemas.ResponsesStreamResponseTypeOutputItemDone:
+		return serverToolSynthesizesResultBlock(resp.Item)
+	case schemas.ResponsesStreamResponseTypeWebSearchCallInProgress,
+		schemas.ResponsesStreamResponseTypeWebSearchCallSearching,
+		schemas.ResponsesStreamResponseTypeWebSearchCallCompleted,
+		schemas.ResponsesStreamResponseTypeWebSearchCallResultsAdded,
+		schemas.ResponsesStreamResponseTypeWebSearchCallResultsCompleted,
+		schemas.ResponsesStreamResponseTypeWebFetchCallInProgress,
+		schemas.ResponsesStreamResponseTypeWebFetchCallFetching,
+		schemas.ResponsesStreamResponseTypeWebFetchCallCompleted,
+		schemas.ResponsesStreamResponseTypeCodeInterpreterCallInProgress,
+		schemas.ResponsesStreamResponseTypeCodeInterpreterCallInterpreting,
+		schemas.ResponsesStreamResponseTypeCodeInterpreterCallCompleted,
+		schemas.ResponsesStreamResponseTypeCodeInterpreterCallCodeDelta,
+		schemas.ResponsesStreamResponseTypeCodeInterpreterCallCodeDone:
+		return true
+	}
+	return false
+}
+
+// isClaudeModel reports whether this attempt talks to a native Anthropic Messages surface, which
+// is what makes forwarding the upstream response verbatim safe. model is the caller-sent model and
+// alias the resolved wire model, empty at ingress; provider is empty only when the caller sent no
+// provider prefix.
+//
+// Bedrock Mantle, Vertex and Azure are multi-family, so they resolve the model family instead of
+// sniffing names: an alias labelled "claude-opus" may well point at an OpenAI model, and passing an
+// OpenAI Responses body back to an Anthropic client yields a malformed (HTTP 200) response.
+func isClaudeModel(ctx *schemas.BifrostContext, model, alias, provider string) bool {
+	switch provider {
+	case string(schemas.Anthropic):
+		return true
+	case string(schemas.BedrockMantle), string(schemas.Vertex), string(schemas.Azure):
+		// alias is empty at ingress, where the caller-sent model is all there is to resolve against.
+		candidate := alias
+		if candidate == "" {
+			candidate = model
+		}
+		// Name check first so this stays a strict subset of the pre-family behavior: the family
+		// resolution can only downgrade a Claude-looking name, never promote a non-Claude one.
+		return (schemas.IsAnthropicModel(model) || schemas.IsAnthropicModel(alias)) &&
+			schemas.IsAnthropicModelFamily(ctx, candidate)
+	case "":
+		return schemas.IsAnthropicModel(model) || schemas.IsAnthropicModel(alias)
+	}
+	return false
 }
 
 // extractAnthropicListModelsParams extracts query parameters for list models request
@@ -497,23 +546,30 @@ func CreateAnthropicBatchRouteConfigs(pathPrefix string, handlerStore lib.Handle
 					isNonAnthropicProvider = true
 				}
 				var model *string
+				mixedModels := false
 				requests := make([]schemas.BatchRequestItem, len(anthropicReq.Requests))
 				for i, r := range anthropicReq.Requests {
-					if isNonAnthropicProvider {
-						requestModel, ok := r.Params["model"].(string)
-						if !ok {
+					requestModel, ok := r.Params["model"].(string)
+					if !ok || requestModel == "" {
+						// Only the non-Anthropic providers need a model to route at all.
+						if isNonAnthropicProvider {
 							return nil, errors.New("model is required")
 						}
-						if model == nil {
-							model = schemas.Ptr(requestModel)
-						} else if *model != requestModel {
+					} else if model == nil {
+						model = schemas.Ptr(requestModel)
+					} else if *model != requestModel {
+						if isNonAnthropicProvider {
 							return nil, errors.New("for non-Anthropic providers, model must be the same for all requests")
 						}
+						mixedModels = true
 					}
 					requests[i] = schemas.BatchRequestItem{
 						CustomID: r.CustomID,
 						Params:   r.Params,
 					}
+				}
+				if mixedModels {
+					model = nil
 				}
 				br := &BatchRequest{
 					Type: schemas.BatchCreateRequest,
@@ -912,6 +968,11 @@ func CreateAnthropicFilesRouteConfigs(pathPrefix string, handlerStore lib.Handle
 			}
 			uploadReq.File = fileData
 			uploadReq.Filename = fileHeader.Filename
+			if contentTypeValues := form.Value["content_type"]; len(contentTypeValues) > 0 && contentTypeValues[0] != "" {
+				uploadReq.ContentType = &contentTypeValues[0]
+			} else if partContentType := strings.TrimSpace(fileHeader.Header.Get("Content-Type")); partContentType != "" {
+				uploadReq.ContentType = &partContentType
+			}
 			return nil
 		},
 		FileRequestConverter: func(ctx *schemas.BifrostContext, req any) (*FileRequest, error) {
@@ -927,10 +988,11 @@ func CreateAnthropicFilesRouteConfigs(pathPrefix string, handlerStore lib.Handle
 				return &FileRequest{
 					Type: schemas.FileUploadRequest,
 					UploadRequest: &schemas.BifrostFileUploadRequest{
-						File:     uploadReq.File,
-						Filename: uploadReq.Filename,
-						Purpose:  schemas.FilePurpose(uploadReq.Purpose),
-						Provider: provider,
+						File:        uploadReq.File,
+						Filename:    uploadReq.Filename,
+						Purpose:     schemas.FilePurpose(uploadReq.Purpose),
+						ContentType: uploadReq.ContentType,
+						Provider:    provider,
 					},
 				}, nil
 			}

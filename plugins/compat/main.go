@@ -5,6 +5,9 @@
 package compat
 
 import (
+	"slices"
+
+	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
 )
@@ -19,6 +22,25 @@ type Config struct {
 	ShouldConvertParams    bool `json:"should_convert_params"`
 }
 
+// UnmarshalJSON defaults all bool fields to true when absent from JSON.
+func (c *Config) UnmarshalJSON(data []byte) error {
+	type config struct {
+		ConvertTextToChat      *bool `json:"convert_text_to_chat"`
+		ConvertChatToResponses *bool `json:"convert_chat_to_responses"`
+		ShouldDropParams       *bool `json:"should_drop_params"`
+		ShouldConvertParams    *bool `json:"should_convert_params"`
+	}
+	var s config
+	if err := sonic.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	c.ConvertTextToChat = s.ConvertTextToChat == nil || *s.ConvertTextToChat
+	c.ConvertChatToResponses = s.ConvertChatToResponses == nil || *s.ConvertChatToResponses
+	c.ShouldDropParams = s.ShouldDropParams == nil || *s.ShouldDropParams
+	c.ShouldConvertParams = s.ShouldConvertParams == nil || *s.ShouldConvertParams
+	return nil
+}
+
 // IsEnabled returns true if any compat feature is enabled
 func (c Config) IsEnabled() bool {
 	return c.ConvertTextToChat || c.ConvertChatToResponses || c.ShouldDropParams || c.ShouldConvertParams
@@ -29,11 +51,13 @@ func (c Config) IsEnabled() bool {
 // completion requests for models that only support chat completions, matching
 // LiteLLM's behavior. It also converts chat completion requests to responses
 // for models that only support the responses endpoint.
+// The plugin is registered once per process, so it holds no per-request state:
+// anything PreLLMHook needs to hand to PostLLMHook travels on the request's
+// BifrostContext instead.
 type CompatPlugin struct {
-	config        Config
-	logger        schemas.Logger
-	modelCatalog  *modelcatalog.ModelCatalog
-	droppedParams []string
+	config       Config
+	logger       schemas.Logger
+	modelCatalog *modelcatalog.ModelCatalog
 }
 
 // Init creates a new compat plugin instance with model catalog support.
@@ -54,6 +78,12 @@ func (p *CompatPlugin) GetName() string {
 	return PluginName
 }
 
+// HTTPTransportPreAuthHook is a no-op: this plugin does no credential work, so it has
+// nothing to do before the transport authenticates the request (HTTPTransportPlugin interface).
+func (*CompatPlugin) HTTPTransportPreAuthHook(_ *schemas.BifrostContext, _ *schemas.HTTPRequest) (*schemas.HTTPResponse, error) {
+	return nil, nil
+}
+
 // HTTPTransportPreHook is not used for this plugin
 func (p *CompatPlugin) HTTPTransportPreHook(ctx *schemas.BifrostContext, req *schemas.HTTPRequest) (*schemas.HTTPResponse, error) {
 	return nil, nil
@@ -69,11 +99,22 @@ func (p *CompatPlugin) HTTPTransportStreamChunkHook(ctx *schemas.BifrostContext,
 	return chunk, nil
 }
 
+// PreRequestHook implements schemas.LLMPlugin (no-op — required for plugin indexing).
+func (p *CompatPlugin) PreRequestHook(_ *schemas.BifrostContext, _ *schemas.BifrostRequest) error {
+	return nil
+}
+
 // PreLLMHook intercepts requests and applies LiteLLM-compatible request normalization.
 func (p *CompatPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
 	if ctx == nil || req == nil {
 		return req, nil, nil
 	}
+
+	// A fallback re-runs the full plugin pipeline on the same context, and the
+	// dropped-param list below is only written when something was actually
+	// dropped. Without this clear, an attempt that drops nothing inherits the
+	// previous attempt's list and PostLLMHook reports it as this response's.
+	ctx.ClearValue(schemas.BifrostContextKeyCompatDroppedParams)
 
 	convertTextToChatOverride, convertTextToChatOverrideEnabled := ctx.Value(schemas.BifrostContextKeyCompatConvertTextToChat).(bool)
 	convertChatToResponsesOverride, convertChatToResponsesOverrideEnabled := ctx.Value(schemas.BifrostContextKeyCompatConvertChatToResponses).(bool)
@@ -81,10 +122,9 @@ func (p *CompatPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 	shouldConvertParamsOverride, shouldConvertParamsOverrideEnabled := ctx.Value(schemas.BifrostContextKeyCompatShouldConvertParams).(bool)
 
 	modifiedReq := req
-	if (shouldDropParamsOverrideEnabled && shouldDropParamsOverride) || (shouldConvertParamsOverrideEnabled && shouldDropParamsOverride) || p.config.ShouldConvertParams || p.config.ShouldDropParams {
+	if (shouldDropParamsOverrideEnabled && shouldDropParamsOverride) || (shouldConvertParamsOverrideEnabled && shouldConvertParamsOverride) || p.config.ShouldConvertParams || p.config.ShouldDropParams {
 		modifiedReq = cloneBifrostReq(req)
 	}
-	p.droppedParams = nil
 
 	// Text completion → chat conversion
 	if (convertTextToChatOverrideEnabled && convertTextToChatOverride) || p.config.ConvertTextToChat {
@@ -105,9 +145,17 @@ func (p *CompatPlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.Bifr
 		_, model, _ := modifiedReq.GetRequestFields()
 		if model != "" {
 			if supportedParams := p.modelCatalog.GetSupportedParameters(model); supportedParams != nil {
-				droppedParams := dropUnsupportedParams(modifiedReq, supportedParams)
+				droppedParams := dropUnsupportedParams(ctx, modifiedReq, supportedParams)
 				if len(droppedParams) > 0 {
-					p.droppedParams = droppedParams
+					ctx.SetValue(schemas.BifrostContextKeyCompatDroppedParams, droppedParams)
+					p.logger.Debug("compat: dropped unsupported params for model %s: %v", model, droppedParams)
+					// service_tier decides what the caller is billed. Dropping it
+					// downgrades the request to the provider's default tier with no
+					// upstream error and no difference in the response body, so it
+					// is worth surfacing above Debug.
+					if slices.Contains(droppedParams, "service_tier") {
+						p.logger.Warn("compat: dropped service_tier for model %s - the model catalog does not list service_tier support for this model, so the request will be served and billed at the provider's default tier", model)
+					}
 				}
 			}
 		}
@@ -139,8 +187,10 @@ func (p *CompatPlugin) PostLLMHook(ctx *schemas.BifrostContext, result *schemas.
 	}
 
 	if result != nil {
-		if extraFields := result.GetExtraFields(); extraFields != nil {
-			extraFields.DroppedCompatPluginParams = p.droppedParams
+		if droppedParams, ok := ctx.Value(schemas.BifrostContextKeyCompatDroppedParams).([]string); ok {
+			if extraFields := result.GetExtraFields(); extraFields != nil {
+				extraFields.DroppedCompatPluginParams = droppedParams
+			}
 		}
 	}
 

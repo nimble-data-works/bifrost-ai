@@ -19,6 +19,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/modelcatalog"
+	governanceplugin "github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
@@ -29,6 +30,32 @@ type ModelsManager interface {
 	RemoveProvider(ctx context.Context, provider schemas.ModelProvider) error
 	GetModelsForProvider(provider schemas.ModelProvider) []string
 	GetUnfilteredModelsForProvider(provider schemas.ModelProvider) []string
+	UpsertModelPricingAttributes(ctx context.Context, entries []ModelPricingAttributesEntry) error
+	OnKeyAdded(ctx context.Context, provider schemas.ModelProvider, key schemas.Key) error
+	OnKeyUpdated(ctx context.Context, provider schemas.ModelProvider, key schemas.Key) error
+	OnKeyDeleted(ctx context.Context, provider schemas.ModelProvider, keyID string) error
+	// RefreshLiveModelsForKey re-fetches list-models for a single key on
+	// demand. Returns ErrRefreshInProgress when the provider is already being
+	// refreshed.
+	RefreshLiveModelsForKey(ctx context.Context, provider schemas.ModelProvider, keyID string) error
+	// RefreshLiveModelsForAllKeys re-fetches list-models across every enabled
+	// key of the provider on demand. Returns ErrRefreshInProgress when the
+	// provider is already being refreshed.
+	RefreshLiveModelsForAllKeys(ctx context.Context, provider schemas.ModelProvider) error
+}
+
+// ErrRefreshInProgress is returned by the on-demand model refresh entrypoints
+// when a refresh for the same provider is already running. Repeated presses of
+// the UI refresh button collapse into the in-flight pass rather than each
+// spawning their own (enabled keys x 2) burst of upstream calls.
+var ErrRefreshInProgress = errors.New("model refresh already in progress for this provider")
+
+// ModelPricingAttributesEntry is the wire shape for PUT /api/models/catalog.
+// (model, provider) is the natural key on governance_model_pricing.
+type ModelPricingAttributesEntry struct {
+	Model                string            `json:"model"`
+	Provider             string            `json:"provider"`
+	AdditionalAttributes map[string]string `json:"additional_attributes,omitempty"`
 }
 
 // ProviderHandler manages HTTP requests for provider operations
@@ -122,11 +149,17 @@ func (h *ProviderHandler) RegisterRoutes(r *router.Router, middlewares ...schema
 	r.PUT("/api/providers/{provider}/keys/{key_id}", lib.ChainMiddlewares(h.updateProviderKey, middlewares...))
 	r.DELETE("/api/providers/{provider}", lib.ChainMiddlewares(h.deleteProvider, middlewares...))
 	r.DELETE("/api/providers/{provider}/keys/{key_id}", lib.ChainMiddlewares(h.deleteProviderKey, middlewares...))
+	// On-demand model discovery. The catalog otherwise refreshes on the
+	// configured live_models_sync_interval, so these let an operator pick up a
+	// newly served model (or re-check a failing key) without waiting.
+	r.POST("/api/providers/{provider}/refresh-models", lib.ChainMiddlewares(h.refreshProviderModels, middlewares...))
+	r.POST("/api/providers/{provider}/keys/{key_id}/refresh-models", lib.ChainMiddlewares(h.refreshProviderKeyModels, middlewares...))
 	r.GET("/api/keys", lib.ChainMiddlewares(h.listKeys, middlewares...))
 	r.GET("/api/models", lib.ChainMiddlewares(h.listModels, middlewares...))
 	r.GET("/api/models/details", lib.ChainMiddlewares(h.listModelDetails, middlewares...))
 	r.GET("/api/models/parameters", lib.ChainMiddlewares(h.getModelParameters, middlewares...))
 	r.GET("/api/models/base", lib.ChainMiddlewares(h.listBaseModels, middlewares...))
+	r.PUT("/api/models/catalog", lib.ChainMiddlewares(h.upsertModelCatalogEntries, middlewares...))
 }
 
 // listProviders handles GET /api/providers - List all providers
@@ -226,7 +259,7 @@ func (h *ProviderHandler) getProvider(ctx *fasthttp.RequestCtx) {
 func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 	var payload providerCreatePayload
 	if err := sonic.Unmarshal(ctx.PostBody(), &payload); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid JSON: %v", err))
+		SendError(ctx, fasthttp.StatusBadRequest, "Invalid request payload")
 		return
 	}
 	// Validate provider
@@ -270,6 +303,12 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 			SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid retry backoff: %v", err))
 			return
 		}
+		if payload.NetworkConfig.BaseURL != "" {
+			if err := bifrost.ValidateExternalURL(payload.NetworkConfig.BaseURL, payload.NetworkConfig.AllowPrivateNetwork); err != nil {
+				SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid base URL: %v", err))
+				return
+			}
+		}
 	}
 	// Check if provider already exists
 	if _, err := h.inMemoryStore.GetProviderConfigRedacted(payload.Provider); err != nil {
@@ -310,9 +349,15 @@ func (h *ProviderHandler) addProvider(ctx *fasthttp.RequestCtx) {
 	}
 	logger.Info("Provider %s added successfully", payload.Provider)
 
-	// Attempt model discovery
-	if err := h.attemptModelDiscovery(ctx, payload.Provider, payload.CustomProviderConfig); err != nil {
-		logger.Warn("Model discovery failed for provider %s: %v", payload.Provider, err)
+	if err := h.reloadProviderAfterCreate(ctx, payload.Provider); err != nil {
+		logger.Warn("Failed to reload provider %s after add: %v", payload.Provider, err)
+		if rollbackErr := h.inMemoryStore.RemoveProvider(context.Background(), payload.Provider); rollbackErr != nil {
+			logger.Error("Failed to rollback provider %s after reload failure: %v", payload.Provider, rollbackErr)
+			SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to initialize provider after add: %v (rollback failed: %v)", err, rollbackErr))
+			return
+		}
+		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to initialize provider after add: %v", err))
+		return
 	}
 
 	// Get redacted config for response (in-memory store is now updated by updateKeyStatus)
@@ -359,7 +404,22 @@ func (h *ProviderHandler) updateProvider(ctx *fasthttp.RequestCtx) {
 	}{}
 
 	if err := sonic.Unmarshal(ctx.PostBody(), &payload); err != nil {
-		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid JSON: %v", err))
+		SendError(ctx, fasthttp.StatusBadRequest, "Invalid request payload")
+		return
+	}
+
+	// Reject `keys` in the request body. This endpoint manages provider-level
+	// configuration only; keys are managed via the dedicated /keys endpoints
+	// (POST/PUT/DELETE /api/providers/{provider}/keys[/{key_id}]). Accepting
+	// the field silently would discard the caller's intent — the construction
+	// below ignores `payload.Keys` and reuses `oldConfigRaw.Keys`. Failing
+	// fast keeps the API contract honest.
+	if len(payload.Keys) > 0 {
+		SendError(
+			ctx,
+			fasthttp.StatusBadRequest,
+			"keys are not accepted on this endpoint; use POST/PUT /api/providers/{provider}/keys[/{key_id}] to manage keys",
+		)
 		return
 	}
 
@@ -375,6 +435,19 @@ func (h *ProviderHandler) updateProvider(ctx *fasthttp.RequestCtx) {
 
 	if oldConfigRaw == nil {
 		oldConfigRaw = &configstore.ProviderConfig{}
+	}
+
+	oldRedactedConfig, err := h.inMemoryStore.GetProviderConfigRedacted(provider)
+	if err != nil {
+		if !errors.Is(err, lib.ErrNotFound) {
+			logger.Warn("Failed to get old redacted config for provider %s: %v", provider, err)
+			SendError(ctx, fasthttp.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+
+	if oldRedactedConfig == nil {
+		oldRedactedConfig = &configstore.ProviderConfig{}
 	}
 
 	// Construct ProviderConfig from individual fields (keys are managed separately via /keys endpoints)
@@ -419,19 +492,33 @@ func (h *ProviderHandler) updateProvider(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid retry backoff: %v", err))
 		return
 	}
+	if nc.BaseURL != "" {
+		if err := bifrost.ValidateExternalURL(nc.BaseURL, nc.AllowPrivateNetwork); err != nil {
+			SendError(ctx, fasthttp.StatusBadRequest, fmt.Sprintf("Invalid base URL: %v", err))
+			return
+		}
+	}
 
 	config.ConcurrencyAndBufferSize = &payload.ConcurrencyAndBufferSize
 	// Merge network config - restore ca_cert_pem if the redacted placeholder was sent back
-	if oldConfigRaw.NetworkConfig != nil && (nc.CACertPEM == "<REDACTED>" || nc.CACertPEM == "********") {
-		nc.CACertPEM = oldConfigRaw.NetworkConfig.CACertPEM
+	if oldConfigRaw.NetworkConfig != nil && oldRedactedConfig.NetworkConfig != nil && nc.CACertPEM != nil {
+		if nc.CACertPEM.IsRedacted() && nc.CACertPEM.Equals(oldRedactedConfig.NetworkConfig.CACertPEM) {
+			nc.CACertPEM = oldConfigRaw.NetworkConfig.CACertPEM
+		}
 	}
 	config.NetworkConfig = &nc
 	// Merge proxy config - preserve secrets if redacted values were sent back
-	if payload.ProxyConfig != nil && oldConfigRaw.ProxyConfig != nil {
-		if payload.ProxyConfig.IsRedactedValue(payload.ProxyConfig.Password) {
+	if payload.ProxyConfig != nil && oldConfigRaw.ProxyConfig != nil && oldRedactedConfig.ProxyConfig != nil {
+		if payload.ProxyConfig.URL != nil && payload.ProxyConfig.URL.IsRedacted() && payload.ProxyConfig.URL.Equals(oldRedactedConfig.ProxyConfig.URL) {
+			payload.ProxyConfig.URL = oldConfigRaw.ProxyConfig.URL
+		}
+		if payload.ProxyConfig.Username != nil && payload.ProxyConfig.Username.IsRedacted() && payload.ProxyConfig.Username.Equals(oldRedactedConfig.ProxyConfig.Username) {
+			payload.ProxyConfig.Username = oldConfigRaw.ProxyConfig.Username
+		}
+		if payload.ProxyConfig.Password != nil && payload.ProxyConfig.Password.IsRedacted() && payload.ProxyConfig.Password.Equals(oldRedactedConfig.ProxyConfig.Password) {
 			payload.ProxyConfig.Password = oldConfigRaw.ProxyConfig.Password
 		}
-		if payload.ProxyConfig.IsRedactedValue(payload.ProxyConfig.CACertPEM) {
+		if payload.ProxyConfig.CACertPEM != nil && payload.ProxyConfig.CACertPEM.IsRedacted() && payload.ProxyConfig.CACertPEM.Equals(oldRedactedConfig.ProxyConfig.CACertPEM) {
 			payload.ProxyConfig.CACertPEM = oldConfigRaw.ProxyConfig.CACertPEM
 		}
 	}
@@ -475,10 +562,20 @@ func (h *ProviderHandler) updateProvider(ctx *fasthttp.RequestCtx) {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to update provider: %v", err))
 		return
 	}
-	// Attempt model discovery
-	err = h.attemptModelDiscovery(ctx, provider, payload.CustomProviderConfig)
-	if err != nil {
-		logger.Warn("Model discovery failed for provider %s: %v", provider, err)
+	// Attempt model discovery (also triggers cluster broadcast via ReloadProvider).
+	// For keyless providers, model discovery is skipped but we still need to
+	// call ReloadProvider directly so the config change is broadcast to cluster peers.
+	if payload.CustomProviderConfig != nil && payload.CustomProviderConfig.IsKeyLess {
+		ctxWithTimeout, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if _, reloadErr := h.modelsManager.ReloadProvider(ctxWithTimeout, provider); reloadErr != nil {
+			logger.Warn("ReloadProvider failed for keyless provider %s: %v", provider, reloadErr)
+		}
+	} else {
+		err = h.attemptModelDiscovery(ctx, provider, payload.CustomProviderConfig)
+		if err != nil {
+			logger.Warn("Model discovery failed for provider %s: %v", provider, err)
+		}
 	}
 
 	// Get redacted config for response (in-memory store is now updated by updateKeyStatus)
@@ -546,6 +643,7 @@ func (h *ProviderHandler) listKeys(ctx *fasthttp.RequestCtx) {
 type ModelResponse struct {
 	Name             string   `json:"name"`
 	Provider         string   `json:"provider"`
+	IsDeprecated     bool     `json:"is_deprecated,omitempty"`
 	AccessibleByKeys []string `json:"accessible_by_keys,omitempty"`
 }
 
@@ -557,19 +655,68 @@ type ListModelsResponse struct {
 
 // ModelDetailsResponse represents a model with capability metadata.
 type ModelDetailsResponse struct {
-	Name             string                `json:"name"`
-	Provider         string                `json:"provider"`
-	ContextLength    *int                  `json:"context_length,omitempty"`
-	MaxInputTokens   *int                  `json:"max_input_tokens,omitempty"`
-	MaxOutputTokens  *int                  `json:"max_output_tokens,omitempty"`
-	Architecture     *schemas.Architecture `json:"architecture,omitempty"`
-	AccessibleByKeys []string              `json:"accessible_by_keys,omitempty"`
+	Name                 string                `json:"name"`
+	Provider             string                `json:"provider"`
+	ContextLength        *int                  `json:"context_length,omitempty"`
+	MaxInputTokens       *int                  `json:"max_input_tokens,omitempty"`
+	MaxOutputTokens      *int                  `json:"max_output_tokens,omitempty"`
+	InputCostPerToken    *float64              `json:"input_cost_per_token,omitempty"`
+	OutputCostPerToken   *float64              `json:"output_cost_per_token,omitempty"`
+	CacheWriteCost       *float64              `json:"cache_creation_input_token_cost,omitempty"`
+	CacheReadCost        *float64              `json:"cache_read_input_token_cost,omitempty"`
+	Architecture         *schemas.Architecture `json:"architecture,omitempty"`
+	IsDeprecated         bool                  `json:"is_deprecated,omitempty"`
+	AdditionalAttributes map[string]string     `json:"additional_attributes,omitempty"`
+	AccessibleByKeys     []string              `json:"accessible_by_keys,omitempty"`
+
+	// OverriddenPricing carries the post-override value of each cost field the
+	// UI displays, and only for fields the applied override actually changes —
+	// the client strikes through exactly the fields present here. Nil when no
+	// global/provider-scoped override applies.
+	OverriddenPricing *ModelOverriddenPricing `json:"overridden_pricing,omitempty"`
+	// AppliedOverrideID identifies which override produced OverriddenPricing.
+	AppliedOverrideID string `json:"applied_override_id,omitempty"`
+	// PricingOverrideIDs lists every override matching this model, including
+	// virtual-key/user/provider-key scoped ones that do NOT affect
+	// OverriddenPricing and are shown informationally. Resolve against
+	// ListModelDetailsResponse.PricingOverrides.
+	PricingOverrideIDs []string `json:"pricing_override_ids,omitempty"`
+}
+
+// ModelOverriddenPricing carries the post-override value of each displayed
+// cost field. A field is non-nil only when the applied override changes it.
+type ModelOverriddenPricing struct {
+	InputCostPerToken  *float64 `json:"input_cost_per_token,omitempty"`
+	OutputCostPerToken *float64 `json:"output_cost_per_token,omitempty"`
+	CacheWriteCost     *float64 `json:"cache_creation_input_token_cost,omitempty"`
+	CacheReadCost      *float64 `json:"cache_read_input_token_cost,omitempty"`
+}
+
+// ModelPricingOverrideSummary describes one pricing override referenced by a
+// model row.
+type ModelPricingOverrideSummary struct {
+	ID            string                      `json:"id"`
+	Name          string                      `json:"name"`
+	ScopeKind     modelcatalog.ScopeKind      `json:"scope_kind"`
+	UserID        *string                     `json:"user_id,omitempty"`
+	VirtualKeyID  *string                     `json:"virtual_key_id,omitempty"`
+	ProviderID    *string                     `json:"provider_id,omitempty"`
+	ProviderKeyID *string                     `json:"provider_key_id,omitempty"`
+	MatchType     modelcatalog.MatchType      `json:"match_type"`
+	Pattern       string                      `json:"pattern"`
+	RequestTypes  []schemas.RequestType       `json:"request_types,omitempty"`
+	Patch         modelcatalog.PricingOptions `json:"patch"`
 }
 
 // ListModelDetailsResponse represents the response for listing detailed models.
 type ListModelDetailsResponse struct {
 	Models []ModelDetailsResponse `json:"models"`
 	Total  int                    `json:"total"`
+	// PricingOverrides indexes every override referenced by any row, keyed by
+	// ID. Deduplicated here rather than inlined per row: a single global
+	// wildcard override would otherwise be serialized once for every model on
+	// the page.
+	PricingOverrides map[string]ModelPricingOverrideSummary `json:"pricing_overrides,omitempty"`
 }
 
 type modelListQuery struct {
@@ -577,7 +724,12 @@ type modelListQuery struct {
 	Query      string
 	KeyIDs     []string
 	Limit      int
+	Offset     int
 	Unfiltered bool
+	// VK-based filtering: populated when a virtual key is found in request headers.
+	// HasVKFilter=true restricts providers/models to those allowed by the VK.
+	HasVKFilter       bool
+	VKProviderConfigs []tables.TableVirtualKeyProviderConfig
 }
 
 type listedModel struct {
@@ -591,10 +743,16 @@ type listedModel struct {
 //   - query: Filter models by name (case-insensitive partial match)
 //   - provider: Filter by specific provider name
 //   - keys: Comma-separated list of provider key UUIDs to filter models accessible by those keys
-//   - vks: Comma-separated list of virtual key UUIDs to filter models accessible by those virtual keys
 //   - limit: Maximum number of results to return (default: 5)
+//
+// Request headers:
+//   - x-bf-vk / Authorization: Bearer / x-api-key / x-goog-api-key: Virtual key (sk-bf-…) to scope
+//     results to providers and models allowed by that virtual key.
 func (h *ProviderHandler) listModels(ctx *fasthttp.RequestCtx) {
-	query := parseModelListQuery(ctx, 5)
+	query, ok := h.parseModelListQuery(ctx, 5)
+	if !ok {
+		return
+	}
 	allModels, total, err := h.listManagementModels(query)
 	if err != nil {
 		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to get providers: %v", err))
@@ -604,8 +762,9 @@ func (h *ProviderHandler) listModels(ctx *fasthttp.RequestCtx) {
 	responseModels := make([]ModelResponse, 0, len(allModels))
 	for _, model := range allModels {
 		entry := ModelResponse{
-			Name:     model.Name,
-			Provider: string(model.Provider),
+			Name:         model.Name,
+			Provider:     string(model.Provider),
+			IsDeprecated: h.isModelDeprecated(model.Name, model.Provider),
 		}
 		if len(model.AccessibleByKeys) > 0 {
 			entry.AccessibleByKeys = model.AccessibleByKeys
@@ -628,8 +787,16 @@ func (h *ProviderHandler) listModels(ctx *fasthttp.RequestCtx) {
 //   - keys: Comma-separated list of key IDs to filter models accessible by those keys
 //   - unfiltered: If true, bypass provider-level model pool restrictions only
 //   - limit: Maximum number of results to return (default: 20)
+//   - offset: Number of results to skip (for pagination)
+//
+// Request headers:
+//   - x-bf-vk / Authorization: Bearer / x-api-key / x-goog-api-key: Virtual key (sk-bf-…) to scope
+//     results to providers and models allowed by that virtual key.
 func (h *ProviderHandler) listModelDetails(ctx *fasthttp.RequestCtx) {
-	query := parseModelListQuery(ctx, 20)
+	query, ok := h.parseModelListQuery(ctx, 20)
+	if !ok {
+		return
+	}
 
 	modelCatalog := h.inMemoryStore.ModelCatalog
 	if modelCatalog == nil {
@@ -644,6 +811,7 @@ func (h *ProviderHandler) listModelDetails(ctx *fasthttp.RequestCtx) {
 	}
 
 	responseModels := make([]ModelDetailsResponse, 0, len(allModels))
+	overrideIndex := map[string]ModelPricingOverrideSummary{}
 	for _, model := range allModels {
 		details := ModelDetailsResponse{
 			Name:     model.Name,
@@ -652,23 +820,125 @@ func (h *ProviderHandler) listModelDetails(ctx *fasthttp.RequestCtx) {
 		if len(model.AccessibleByKeys) > 0 {
 			details.AccessibleByKeys = model.AccessibleByKeys
 		}
-		if capabilities := modelCatalog.GetModelCapabilityEntryForModel(model.Name, model.Provider); capabilities != nil {
+		capabilities := modelCatalog.GetModelCapabilityEntryForModel(model.Name, model.Provider)
+		if capabilities != nil {
 			details.ContextLength = capabilities.ContextLength
 			details.MaxInputTokens = capabilities.MaxInputTokens
 			details.MaxOutputTokens = capabilities.MaxOutputTokens
+			details.InputCostPerToken = capabilities.InputCostPerToken
+			details.OutputCostPerToken = capabilities.OutputCostPerToken
+			details.CacheWriteCost = capabilities.CacheCreationInputTokenCost
+			details.CacheReadCost = capabilities.CacheReadInputTokenCost
 			details.Architecture = capabilities.Architecture
+			details.IsDeprecated = capabilities.IsDeprecated
+			details.AdditionalAttributes = capabilities.AdditionalAttributes
 		}
+
+		// Resolve overrides against the mode the displayed base row came from
+		// (usually chat, but embedding/responses for those models) so an
+		// override scoped to a different mode never strikes this row's price.
+		mode := defaultCatalogPricingMode
+		if capabilities != nil && capabilities.Mode != "" {
+			mode = capabilities.Mode
+		}
+		overrides := modelCatalog.GetCatalogPricingOverrides(model.Name, model.Provider, mode)
+		if len(overrides.Matching) > 0 {
+			details.PricingOverrideIDs = make([]string, 0, len(overrides.Matching))
+			for _, o := range overrides.Matching {
+				details.PricingOverrideIDs = append(details.PricingOverrideIDs, o.ID)
+				if _, seen := overrideIndex[o.ID]; !seen {
+					overrideIndex[o.ID] = toPricingOverrideSummary(o)
+				}
+			}
+		}
+		if overrides.AppliedPatch != nil {
+			if overridden := buildOverriddenPricing(capabilities, overrides.AppliedPatch); overridden != nil {
+				details.OverriddenPricing = overridden
+				details.AppliedOverrideID = overrides.AppliedID
+			}
+		}
+
 		responseModels = append(responseModels, details)
 	}
 
-	SendJSON(ctx, ListModelDetailsResponse{
+	response := ListModelDetailsResponse{
 		Models: responseModels,
 		Total:  total,
-	})
+	}
+	if len(overrideIndex) > 0 {
+		response.PricingOverrides = overrideIndex
+	}
+	SendJSON(ctx, response)
 }
 
-// parseModelListQuery normalizes the management model-list query string.
-func parseModelListQuery(ctx *fasthttp.RequestCtx, defaultLimit int) modelListQuery {
+// defaultCatalogPricingMode is the pricing mode used to resolve overrides for
+// a catalog row with no base pricing entry to read a mode from.
+const defaultCatalogPricingMode = "chat"
+
+// changedCost returns patched only when it differs from base, so the UI never
+// strikes a price through with the identical number.
+func changedCost(base, patched *float64) *float64 {
+	if patched == nil {
+		return nil
+	}
+	if base != nil && *base == *patched {
+		return nil
+	}
+	return patched
+}
+
+// buildOverriddenPricing projects the four displayed costs through the applied
+// patch. base may be nil (an override priced a model absent from the catalog).
+// Returns nil when the patch changes none of the displayed fields.
+func buildOverriddenPricing(base *modelcatalog.PricingEntry, patch *modelcatalog.PricingOptions) *ModelOverriddenPricing {
+	if patch == nil {
+		return nil
+	}
+	var baseOptions modelcatalog.PricingOptions
+	if base != nil {
+		baseOptions = base.Options
+	}
+	overridden := ModelOverriddenPricing{
+		InputCostPerToken:  changedCost(baseOptions.InputCostPerToken, patch.InputCostPerToken),
+		OutputCostPerToken: changedCost(baseOptions.OutputCostPerToken, patch.OutputCostPerToken),
+		CacheWriteCost:     changedCost(baseOptions.CacheCreationInputTokenCost, patch.CacheCreationInputTokenCost),
+		CacheReadCost:      changedCost(baseOptions.CacheReadInputTokenCost, patch.CacheReadInputTokenCost),
+	}
+	if overridden.InputCostPerToken == nil && overridden.OutputCostPerToken == nil &&
+		overridden.CacheWriteCost == nil && overridden.CacheReadCost == nil {
+		return nil
+	}
+	return &overridden
+}
+
+func toPricingOverrideSummary(o modelcatalog.PricingOverride) ModelPricingOverrideSummary {
+	return ModelPricingOverrideSummary{
+		ID:            o.ID,
+		Name:          o.Name,
+		ScopeKind:     o.ScopeKind,
+		UserID:        o.UserID,
+		VirtualKeyID:  o.VirtualKeyID,
+		ProviderID:    o.ProviderID,
+		ProviderKeyID: o.ProviderKeyID,
+		MatchType:     o.MatchType,
+		Pattern:       o.Pattern,
+		RequestTypes:  o.RequestTypes,
+		Patch:         o.Options,
+	}
+}
+
+func (h *ProviderHandler) isModelDeprecated(model string, provider schemas.ModelProvider) bool {
+	modelCatalog := h.inMemoryStore.ModelCatalog
+	if modelCatalog == nil {
+		return false
+	}
+	capabilities := modelCatalog.GetModelCapabilityEntryForModel(model, provider)
+	return capabilities != nil && capabilities.IsDeprecated
+}
+
+// parseModelListQuery normalizes the management model-list query string and resolves
+// any virtual key present in the request headers to populate provider/model filters.
+func (h *ProviderHandler) parseModelListQuery(ctx *fasthttp.RequestCtx, defaultLimit int) (modelListQuery, bool) {
 	queryArgs := ctx.QueryArgs()
 	query := modelListQuery{
 		Provider:   schemas.ModelProvider(string(queryArgs.Peek("provider"))),
@@ -694,8 +964,36 @@ func parseModelListQuery(ctx *fasthttp.RequestCtx, defaultLimit int) modelListQu
 			query.Limit = limit
 		}
 	}
+	if len(queryArgs.Peek("offset")) > 0 {
+		if offset, err := queryArgs.GetUint("offset"); err == nil {
+			query.Offset = offset
+		}
+	}
 
-	return query
+	// Resolve virtual key from request headers and populate provider/model filters.
+	if vkValue := governanceplugin.ParseVirtualKeyFromFastHTTPRequest(ctx); vkValue != nil {
+		trimmedVKValue := strings.TrimSpace(*vkValue)
+
+		if h.dbStore == nil {
+			SendError(ctx, fasthttp.StatusServiceUnavailable, "database store unavailable")
+			return query, false
+		}
+
+		vk, err := h.dbStore.GetVirtualKeyByValue(ctx, trimmedVKValue)
+		if err != nil {
+			if !errors.Is(err, configstore.ErrNotFound) {
+				SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("Failed to resolve virtual key: %v", err))
+				return query, false
+			}
+		}
+
+		if vk != nil {
+			query.HasVKFilter = true
+			query.VKProviderConfigs = vk.ProviderConfigs
+		}
+	}
+
+	return query, true
 }
 
 // listManagementModels lists models across one or all providers and applies the top-level limit.
@@ -711,12 +1009,32 @@ func (h *ProviderHandler) listManagementModels(query modelListQuery) ([]listedMo
 		}
 	}
 
+	// When a virtual key is present, restrict the provider list to those explicitly
+	// permitted by the VK. An empty ProviderConfigs means no providers are allowed
+	// (deny-by-default), so we return nothing even if providers are configured.
+	if query.HasVKFilter {
+		providers = slices.DeleteFunc(providers, func(p schemas.ModelProvider) bool {
+			return !slices.ContainsFunc(query.VKProviderConfigs, func(pc tables.TableVirtualKeyProviderConfig) bool {
+				return strings.EqualFold(pc.Provider, string(p))
+			})
+		})
+	}
+
+	slices.Sort(providers)
+
 	models := make([]listedModel, 0)
 	for _, provider := range providers {
 		models = append(models, h.listManagementModelsForProvider(provider, query)...)
 	}
 
 	total := len(models)
+	if query.Offset > 0 {
+		if query.Offset >= len(models) {
+			models = models[:0]
+		} else {
+			models = models[query.Offset:]
+		}
+	}
 	if query.Limit > 0 && query.Limit < len(models) {
 		models = models[:query.Limit]
 	}
@@ -732,6 +1050,17 @@ func (h *ProviderHandler) listManagementModelsForProvider(
 	models := h.modelsManager.GetModelsForProvider(provider)
 	if query.Unfiltered {
 		models = h.modelsManager.GetUnfilteredModelsForProvider(provider)
+	}
+
+	// Apply VK-level model whitelist filtering.
+	// AllowedModels=["*"] passes all; empty AllowedModels denies all (deny-by-default).
+	if query.HasVKFilter {
+		if idx := slices.IndexFunc(query.VKProviderConfigs, func(pc tables.TableVirtualKeyProviderConfig) bool {
+			return strings.EqualFold(pc.Provider, string(provider))
+		}); idx >= 0 {
+			allowedModels := query.VKProviderConfigs[idx].AllowedModels
+			models = slices.DeleteFunc(models, func(m string) bool { return !allowedModels.IsAllowed(m) })
+		}
 	}
 
 	if len(query.KeyIDs) == 0 || query.Unfiltered {
@@ -804,7 +1133,20 @@ func (h *ProviderHandler) getModelParameters(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
-	params, err := h.dbStore.GetModelParametersByModel(ctx, modelParam)
+	// Prefer catalog-aware resolution so provider-qualified IDs from
+	// /v1/models ("openai/gpt-5.5", "openrouter/openai/gpt-5.5") and bare
+	// aliases resolve to the datasheet's stored key instead of 404ing on an
+	// exact-match miss.
+	var params *tables.TableModelParameters
+	var err error
+	if h.inMemoryStore != nil && h.inMemoryStore.ModelCatalog != nil {
+		params, err = h.inMemoryStore.ModelCatalog.ResolveModelParameters(ctx, modelParam)
+	} else {
+		params, err = h.dbStore.GetModelParametersByModel(ctx, modelParam)
+	}
+	if err == nil && params == nil {
+		err = configstore.ErrNotFound
+	}
 	if err != nil {
 		if errors.Is(err, configstore.ErrNotFound) {
 			SendError(ctx, fasthttp.StatusNotFound, fmt.Sprintf("no parameters found for model %s", modelParam))
@@ -823,18 +1165,21 @@ func (h *ProviderHandler) getModelParameters(ctx *fasthttp.RequestCtx) {
 // When a non-nil catalog is provided, it also checks whether any allowlisted
 // model resolves to the same base model name as the queried model (alias matching).
 func keyAllowsModelForList(key schemas.Key, model string, catalog *modelcatalog.ModelCatalog) bool {
-	if len(key.BlacklistedModels) > 0 && slices.Contains(key.BlacklistedModels, model) {
+	if key.BlacklistedModels.IsBlocked(model) {
 		return false
 	}
 	if len(key.Models) > 0 {
-		if slices.Contains(key.Models, model) {
+		if key.Models.IsAllowed(model) {
 			return true
 		}
 		// Catalog-aware alias matching: a key allowlisting "gpt-4o-2024-08-06"
 		// should also grant access to its base model "gpt-4o" in listings.
 		if catalog != nil {
 			for _, allowed := range key.Models {
-				if catalog.GetBaseModelName(allowed) == model {
+				if strings.EqualFold(
+					catalog.GetBaseModelName(allowed),
+					catalog.GetBaseModelName(model),
+				) {
 					return true
 				}
 			}
@@ -988,6 +1333,16 @@ func (h *ProviderHandler) listBaseModels(ctx *fasthttp.RequestCtx) {
 	SendJSON(ctx, ListBaseModelsResponse{Models: baseModels, Total: total})
 }
 
+// reloadProviderAfterCreate performs a single bounded runtime reload after provider creation.
+// ReloadProvider also refreshes model discovery, so create should not invoke a second discovery pass.
+func (h *ProviderHandler) reloadProviderAfterCreate(ctx *fasthttp.RequestCtx, provider schemas.ModelProvider) error {
+	ctxWithTimeout, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	_, err := h.modelsManager.ReloadProvider(ctxWithTimeout, provider)
+	return err
+}
+
 // attemptModelDiscovery performs model discovery with timeout
 func (h *ProviderHandler) attemptModelDiscovery(ctx *fasthttp.RequestCtx, provider schemas.ModelProvider, customProviderConfig *schemas.CustomProviderConfig) error {
 	// Determine if we should attempt model discovery
@@ -999,7 +1354,7 @@ func (h *ProviderHandler) attemptModelDiscovery(ctx *fasthttp.RequestCtx, provid
 	}
 
 	// Attempt model discovery with reasonable timeout
-	ctxWithTimeout, cancel := context.WithTimeout(ctx, 15*time.Second)
+	ctxWithTimeout, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
 	_, err := h.modelsManager.ReloadProvider(ctxWithTimeout, provider)
@@ -1078,4 +1433,32 @@ func validateRetryBackoff(networkConfig *schemas.NetworkConfig) error {
 		}
 	}
 	return nil
+}
+
+// upsertModelCatalogEntries handles PUT /api/models/catalog — batch-upserts
+// the additional_attributes JSON on the pricing rows keyed by
+// (model, provider). Every requested (model, provider) must already exist in
+// governance_model_pricing; the whole batch is rejected atomically if any
+// entry is missing. An entry with an empty AdditionalAttributes map clears
+// the column for that (model, provider).
+func (h *ProviderHandler) upsertModelCatalogEntries(ctx *fasthttp.RequestCtx) {
+	var payload []ModelPricingAttributesEntry
+	if err := sonic.Unmarshal(ctx.PostBody(), &payload); err != nil {
+		SendError(ctx, fasthttp.StatusBadRequest, "Invalid request payload")
+		return
+	}
+	for i := range payload {
+		payload[i].Model = strings.TrimSpace(payload[i].Model)
+		payload[i].Provider = strings.TrimSpace(payload[i].Provider)
+		if payload[i].Model == "" || payload[i].Provider == "" {
+			SendError(ctx, fasthttp.StatusBadRequest, "model and provider are required for every catalog entry")
+			return
+		}
+	}
+
+	if err := h.modelsManager.UpsertModelPricingAttributes(ctx, payload); err != nil {
+		SendError(ctx, fasthttp.StatusInternalServerError, fmt.Sprintf("failed to upsert catalog entries: %v", err))
+		return
+	}
+	ctx.SetStatusCode(fasthttp.StatusNoContent)
 }

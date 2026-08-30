@@ -42,13 +42,13 @@ type RedisTestSetup struct {
 func NewRedisTestSetup(t *testing.T) *RedisTestSetup {
 	// Get configuration from environment variables
 
-	addr := schemas.NewEnvVar(getEnvWithDefault("REDIS_ADDR", DefaultTestAddr))
-	username := schemas.NewEnvVar(os.Getenv("REDIS_USERNAME"))
-	password := schemas.NewEnvVar(os.Getenv("REDIS_PASSWORD"))
-	db := schemas.NewEnvVar(getEnvWithDefault("REDIS_DB", "0"))
-	useTLS := schemas.NewEnvVar(os.Getenv("REDIS_USE_TLS"))
-	insecureSkipVerify := schemas.NewEnvVar(os.Getenv("REDIS_INSECURE_SKIP_VERIFY"))
-	clusterMode := schemas.NewEnvVar(os.Getenv("REDIS_CLUSTER_MODE"))
+	addr := schemas.NewSecretVar(getEnvWithDefault("REDIS_ADDR", DefaultTestAddr))
+	username := schemas.NewSecretVar(os.Getenv("REDIS_USERNAME"))
+	password := schemas.NewSecretVar(os.Getenv("REDIS_PASSWORD"))
+	db := schemas.NewSecretVar(getEnvWithDefault("REDIS_DB", "0"))
+	useTLS := schemas.NewSecretVar(os.Getenv("REDIS_USE_TLS"))
+	insecureSkipVerify := schemas.NewSecretVar(os.Getenv("REDIS_INSECURE_SKIP_VERIFY"))
+	clusterMode := schemas.NewSecretVar(os.Getenv("REDIS_CLUSTER_MODE"))
 
 	timeoutStr := getEnvWithDefault("REDIS_TIMEOUT", "10s")
 	timeout, err := time.ParseDuration(timeoutStr)
@@ -64,7 +64,7 @@ func NewRedisTestSetup(t *testing.T) *RedisTestSetup {
 		UseTLS:             useTLS,
 		InsecureSkipVerify: insecureSkipVerify,
 		ClusterMode:        clusterMode,
-		ContextTimeout:     timeout,
+		ContextTimeout:     schemas.Duration(timeout),
 	}
 
 	logger := bifrost.NewDefaultLogger(schemas.LogLevelInfo)
@@ -143,6 +143,9 @@ func (ts *RedisTestSetup) ensureNamespaceExists(t *testing.T) {
 		"content": {
 			DataType: VectorStorePropertyTypeString,
 		},
+		"model": {
+			DataType: VectorStorePropertyTypeString,
+		},
 		"response": {
 			DataType: VectorStorePropertyTypeString,
 		},
@@ -194,14 +197,14 @@ func TestRedisConfig_Validation(t *testing.T) {
 		{
 			name: "valid config",
 			config: RedisConfig{
-				Addr: schemas.NewEnvVar("localhost:6379"),
+				Addr: schemas.NewSecretVar("localhost:6379"),
 			},
 			expectError: false,
 		},
 		{
 			name: "missing addr",
 			config: RedisConfig{
-				Username: schemas.NewEnvVar("user"),
+				Username: schemas.NewSecretVar("user"),
 			},
 			expectError: true,
 			errorMsg:    "redis addr is required",
@@ -209,26 +212,26 @@ func TestRedisConfig_Validation(t *testing.T) {
 		{
 			name: "with credentials",
 			config: RedisConfig{
-				Addr:     schemas.NewEnvVar("localhost:6379"),
-				Username: schemas.NewEnvVar("default"),
-				Password: schemas.NewEnvVar(""),
+				Addr:     schemas.NewSecretVar("localhost:6379"),
+				Username: schemas.NewSecretVar("default"),
+				Password: schemas.NewSecretVar(""),
 			},
 			expectError: false,
 		},
 		{
 			name: "with custom db",
 			config: RedisConfig{
-				Addr: schemas.NewEnvVar("localhost:6379"),
-				DB:   schemas.NewEnvVar("1"),
+				Addr: schemas.NewSecretVar("localhost:6379"),
+				DB:   schemas.NewSecretVar("1"),
 			},
 			expectError: false,
 		},
 		{
 			name: "tls enabled",
 			config: RedisConfig{
-				Addr:               schemas.NewEnvVar("localhost:6380"),
-				UseTLS:             schemas.NewEnvVar("true"),
-				InsecureSkipVerify: schemas.NewEnvVar("true"),
+				Addr:               schemas.NewSecretVar("localhost:6380"),
+				UseTLS:             schemas.NewSecretVar("true"),
+				InsecureSkipVerify: schemas.NewSecretVar("true"),
 			},
 			expectError: false,
 		},
@@ -270,10 +273,10 @@ func TestNewRedisStore_ConfiguresStandaloneTLSClient(t *testing.T) {
 	logger := bifrost.NewDefaultLogger(schemas.LogLevelInfo)
 
 	store, err := newRedisStore(context.Background(), RedisConfig{
-		Addr:               schemas.NewEnvVar("localhost:6380"),
-		DB:                 schemas.NewEnvVar("2"),
-		UseTLS:             schemas.NewEnvVar("true"),
-		InsecureSkipVerify: schemas.NewEnvVar("true"),
+		Addr:               schemas.NewSecretVar("localhost:6380"),
+		DB:                 schemas.NewSecretVar("2"),
+		UseTLS:             schemas.NewSecretVar("true"),
+		InsecureSkipVerify: schemas.NewSecretVar("true"),
 	}, logger)
 	require.NoError(t, err)
 
@@ -288,10 +291,10 @@ func TestNewRedisStore_ConfiguresStandaloneTLSClientWithCACert(t *testing.T) {
 	logger := bifrost.NewDefaultLogger(schemas.LogLevelInfo)
 
 	store, err := newRedisStore(context.Background(), RedisConfig{
-		Addr:      schemas.NewEnvVar("localhost:6380"),
-		DB:        schemas.NewEnvVar("2"),
-		UseTLS:    schemas.NewEnvVar("true"),
-		CACertPEM: schemas.NewEnvVar(readTestCACert(t)),
+		Addr:      schemas.NewSecretVar("localhost:6380"),
+		DB:        schemas.NewSecretVar("2"),
+		UseTLS:    schemas.NewSecretVar("true"),
+		CACertPEM: schemas.NewSecretVar(readTestCACert(t)),
 	}, logger)
 	require.NoError(t, err)
 
@@ -306,10 +309,10 @@ func TestNewRedisStore_ConfiguresClusterTLSClient(t *testing.T) {
 	logger := bifrost.NewDefaultLogger(schemas.LogLevelInfo)
 
 	store, err := newRedisStore(context.Background(), RedisConfig{
-		Addr:               schemas.NewEnvVar("localhost:7100"),
-		UseTLS:             schemas.NewEnvVar("true"),
-		InsecureSkipVerify: schemas.NewEnvVar("true"),
-		ClusterMode:        schemas.NewEnvVar("true"),
+		Addr:               schemas.NewSecretVar("localhost:7100"),
+		UseTLS:             schemas.NewSecretVar("true"),
+		InsecureSkipVerify: schemas.NewSecretVar("true"),
+		ClusterMode:        schemas.NewSecretVar("true"),
 	}, logger)
 	require.NoError(t, err)
 
@@ -324,10 +327,10 @@ func TestNewRedisStore_ConfiguresClusterTLSClientWithCACert(t *testing.T) {
 	logger := bifrost.NewDefaultLogger(schemas.LogLevelInfo)
 
 	store, err := newRedisStore(context.Background(), RedisConfig{
-		Addr:        schemas.NewEnvVar("localhost:7100"),
-		UseTLS:      schemas.NewEnvVar("true"),
-		CACertPEM:   schemas.NewEnvVar(readTestCACert(t)),
-		ClusterMode: schemas.NewEnvVar("true"),
+		Addr:        schemas.NewSecretVar("localhost:7100"),
+		UseTLS:      schemas.NewSecretVar("true"),
+		CACertPEM:   schemas.NewSecretVar(readTestCACert(t)),
+		ClusterMode: schemas.NewSecretVar("true"),
 	}, logger)
 	require.NoError(t, err)
 
@@ -342,9 +345,9 @@ func TestNewRedisStore_RejectsInvalidCACertPEM(t *testing.T) {
 	logger := bifrost.NewDefaultLogger(schemas.LogLevelInfo)
 
 	store, err := newRedisStore(context.Background(), RedisConfig{
-		Addr:      schemas.NewEnvVar("localhost:6379"),
-		UseTLS:    schemas.NewEnvVar("true"),
-		CACertPEM: schemas.NewEnvVar("not-valid-pem"),
+		Addr:      schemas.NewSecretVar("localhost:6379"),
+		UseTLS:    schemas.NewSecretVar("true"),
+		CACertPEM: schemas.NewSecretVar("not-valid-pem"),
 	}, logger)
 	require.Error(t, err)
 	assert.Nil(t, store)
@@ -524,7 +527,7 @@ func TestRedisStore_ExecuteSearch_DisableScanFallbackOnQuerySyntaxError(t *testi
 		client: client,
 		logger: bifrost.NewDefaultLogger(schemas.LogLevelDebug),
 		config: RedisConfig{
-			ContextTimeout: time.Second,
+			ContextTimeout: schemas.Duration(time.Second),
 		},
 		namespaceFieldTypes: make(map[string]map[string]VectorStorePropertyType),
 	}
@@ -822,6 +825,117 @@ func TestBuildRedisQueryCondition_NumericEquality(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got := buildRedisQueryCondition(tt.query, fieldTypes)
 			assert.Equal(t, tt.expected, got)
+		})
+	}
+}
+
+func TestEscapeSearchValue(t *testing.T) {
+	tests := []struct {
+		name     string
+		value    string
+		expected string
+	}{
+		{
+			name:     "plain alphanumeric unchanged",
+			value:    "gpt4o_mini",
+			expected: "gpt4o_mini",
+		},
+		{
+			name:     "colon in ollama-style model tag",
+			value:    "gemma31b-q6:latest",
+			expected: `gemma31b\-q6\:latest`,
+		},
+		{
+			name:     "slash in provider-prefixed model",
+			value:    "openai/gpt-4o",
+			expected: `openai\/gpt\-4o`,
+		},
+		{
+			name:     "equals plus and semicolon",
+			value:    "a=b+c;d",
+			expected: `a\=b\+c\;d`,
+		},
+		{
+			name:     "angle brackets",
+			value:    "a<b>c",
+			expected: `a\<b\>c`,
+		},
+		{
+			name:     "literal backslash",
+			value:    `a\b`,
+			expected: `a\\b`,
+		},
+		{
+			name:     "space and punctuation",
+			value:    "my model.v1,x",
+			expected: `my\ model\.v1\,x`,
+		},
+		{
+			name:     "previously covered specials still escaped",
+			value:    `(){}[]*?|&!@#$%^~` + "`" + `"'`,
+			expected: `\(\)\{\}\[\]\*\?\|\&\!\@\#\$\%\^\~\` + "`" + `\"\'`,
+		},
+		{
+			name:     "non-ascii unchanged",
+			value:    "модель-テスト",
+			expected: `модель\-テスト`,
+		},
+		{
+			name:     "malformed utf-8 bytes preserved",
+			value:    "a\xffb",
+			expected: "a\xffb",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, escapeSearchValue(tt.value))
+		})
+	}
+}
+
+func TestBuildRedisQueryCondition_TagValueEscaping(t *testing.T) {
+	fieldTypes := map[string]VectorStorePropertyType{
+		"model": VectorStorePropertyTypeString,
+	}
+
+	tests := []struct {
+		name     string
+		query    Query
+		expected string
+	}{
+		{
+			name: "equal with colon in model tag",
+			query: Query{
+				Field:    "model",
+				Operator: QueryOperatorEqual,
+				Value:    "gemma31b-q6:latest",
+			},
+			expected: `@model:{gemma31b\-q6\:latest}`,
+		},
+		{
+			name: "not equal with slash-prefixed model",
+			query: Query{
+				Field:    "model",
+				Operator: QueryOperatorNotEqual,
+				Value:    "openai/gpt-4o",
+			},
+			expected: `-@model:{openai\/gpt\-4o}`,
+		},
+		{
+			name: "contains any escapes each value",
+			query: Query{
+				Field:    "model",
+				Operator: QueryOperatorContainsAny,
+				Value:    []interface{}{"a:b", "c/d"},
+			},
+			expected: `(@model:{a\:b} | @model:{c\/d})`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, buildRedisQueryCondition(tt.query, fieldTypes))
 		})
 	}
 }
@@ -1378,6 +1492,53 @@ func TestRedisStore_VectorSearch(t *testing.T) {
 		// Should return fewer results due to high threshold
 		t.Logf("High threshold search returned %d results", len(results))
 	})
+
+	t.Run("Vector search with special characters in tag filter", func(t *testing.T) {
+		// Regression test for #5333: TAG values containing ":" (e.g. Ollama model
+		// names like "gemma31b-q6:latest") or "/" (provider-prefixed models like
+		// "openai/gpt-4o") must be escaped or FT.SEARCH fails with a syntax error
+		// or silently returns no results.
+		specialDocs := []struct {
+			key       string
+			embedding []float32
+			model     string
+		}{
+			{generateUUID(), generateTestEmbedding(RedisTestDimension), "gemma31b-q6:latest"},
+			{generateUUID(), generateTestEmbedding(RedisTestDimension), "openai/gpt-4o"},
+		}
+
+		for _, doc := range specialDocs {
+			err := setup.Store.Add(setup.ctx, TestNamespace, doc.key, doc.embedding, map[string]interface{}{
+				"type":  "tech",
+				"model": doc.model,
+			})
+			require.NoError(t, err)
+		}
+
+		// Poll rather than sleep a fixed interval: RediSearch makes a new document
+		// searchable slightly after the write returns, and under `go test ./...`
+		// (many packages sharing one Redis) a fixed 500ms was occasionally too short,
+		// so the search returned nothing. A query error still fails immediately,
+		// since an unescaped value produces a syntax error, not a delay.
+		for _, doc := range specialDocs {
+			queries := []Query{
+				{Field: "model", Operator: QueryOperatorEqual, Value: doc.model},
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				results, err := setup.Store.GetNearest(setup.ctx, TestNamespace, doc.embedding, queries, []string{"type", "model"}, 0.1, 10)
+				require.NoError(t, err, "search must not fail for model %q", doc.model)
+				if len(results) == 1 {
+					assert.Equal(t, doc.model, results[0].Properties["model"])
+					break
+				}
+				if time.Now().After(deadline) {
+					require.Failf(t, "tagged doc not searchable", "expected exactly the doc tagged %q, got %d results after 5s", doc.model, len(results))
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
+	})
 }
 
 func TestRedisStore_CompleteUseCases(t *testing.T) {
@@ -1687,9 +1848,9 @@ func TestVectorStoreFactory_Redis(t *testing.T) {
 		Enabled: true,
 		Type:    VectorStoreTypeRedis,
 		Config: RedisConfig{
-			Addr:     schemas.NewEnvVar(getEnvWithDefault("REDIS_ADDR", DefaultTestAddr)),
-			Username: schemas.NewEnvVar("env.REDIS_USERNAME"),
-			Password: schemas.NewEnvVar("env.REDIS_PASSWORD"),
+			Addr:     schemas.NewSecretVar(getEnvWithDefault("REDIS_ADDR", DefaultTestAddr)),
+			Username: schemas.NewSecretVar("env.REDIS_USERNAME"),
+			Password: schemas.NewSecretVar("env.REDIS_PASSWORD"),
 		},
 	}
 

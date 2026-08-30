@@ -3,19 +3,21 @@ package llmtests
 import (
 	"context"
 	"os"
+	"slices"
 	"testing"
 
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
-// listModelsBifrostContext returns a context for ListModels. For Replicate, sets BifrostContextKeyDirectKey
-// so only the deployments key is used (see replicateProviderTestKeys in account.go). That key must not use an
-// empty Models allowlist, or ListModelsPipeline.ShouldEarlyExit returns no models before the API runs.
+// listModelsBifrostContext returns a context for ListModels. For Replicate, pins the deployments-endpoint
+// key by name (see replicateProviderTestKeys in account.go) so the test always exercises that specific key.
+// That key must not use an empty Models allowlist, or ListModelsPipeline.ShouldEarlyExit returns no models
+// before the API runs.
 func listModelsBifrostContext(parent context.Context, provider schemas.ModelProvider) *schemas.BifrostContext {
 	bfCtx := schemas.NewBifrostContext(parent, schemas.NoDeadline)
 	if provider == schemas.Replicate {
-		bfCtx.SetValue(schemas.BifrostContextKeyDirectKey, ReplicateDirectKeyForListModels())
+		bfCtx.SetValue(schemas.BifrostContextKeyAPIKeyName, ReplicateKeyNameListModels)
 	}
 	return bfCtx
 }
@@ -105,6 +107,23 @@ func RunListModelsTest(t *testing.T, client *bifrost.Bifrost, ctx context.Contex
 		}
 
 		t.Logf("✅ Validated %d models with proper structure", validModels)
+
+		// OpenRouter's default /v1/models response excludes embedding models entirely
+		// (they're a disjoint catalog fetched separately and merged in). Guard against
+		// missing embedding models.
+		if testConfig.Provider == schemas.OpenRouter {
+			hasEmbeddingModel := false
+			for _, model := range response.Data {
+				if model.Architecture != nil && slices.Contains(model.Architecture.OutputModalities, "embeddings") {
+					hasEmbeddingModel = true
+					break
+				}
+			}
+			if !hasEmbeddingModel {
+				t.Fatalf("❌ OpenRouter ListModels response contains no embedding models (architecture.output_modalities=embeddings)")
+			}
+			t.Logf("✅ OpenRouter ListModels response includes embedding models")
+		}
 
 		// Validate latency is reasonable (non-negative and not absurdly high)
 		if response.ExtraFields.Latency < 0 {

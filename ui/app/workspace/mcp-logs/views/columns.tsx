@@ -1,10 +1,11 @@
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Status, StatusBarColors, Statuses } from "@/lib/constants/logs";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdownMenu";
+import { mapAppToClientApp, mapUserAgentToApp, Status, StatusBarColors, Statuses } from "@/lib/constants/logs";
 import type { MCPToolLogEntry } from "@/lib/types/logs";
-import { ColumnDef } from "@tanstack/react-table";
-import { ArrowUpDown, Trash2 } from "lucide-react";
+import { ColumnDef, Row } from "@tanstack/react-table";
 import { format, isValid } from "date-fns";
+import { ArrowUpDown, MoreHorizontal, Trash2 } from "lucide-react";
 
 // Helper function to validate status and return a safe Status value
 const getValidatedStatus = (status: string): Status => {
@@ -19,6 +20,7 @@ const getValidatedStatus = (status: string): Status => {
 export const createMCPColumns = (
 	handleDelete: (log: MCPToolLogEntry) => Promise<void>,
 	hasDeleteAccess: boolean,
+	customAppIcons: Record<string, string> = {},
 ): ColumnDef<MCPToolLogEntry>[] => [
 	{
 		accessorKey: "status",
@@ -70,6 +72,22 @@ export const createMCPColumns = (
 		},
 	},
 	{
+		id: "app",
+		accessorKey: "app",
+		header: "App",
+		size: 140,
+		cell: ({ row }) => {
+			const app = row.original.app ? mapAppToClientApp(row.original.app) : mapUserAgentToApp(row.original.user_agent);
+			const icon = row.original.app ? customAppIcons[row.original.app] || app.icon : app.icon;
+			return (
+				<div className="flex min-w-0 items-center gap-2" title={row.original.user_agent || undefined}>
+					{icon ? <img src={icon} alt={app.name} width={14} height={14} loading="lazy" decoding="async" /> : null}
+					<span className="truncate text-[12px]">{app.name}</span>
+				</div>
+			);
+		},
+	},
+	{
 		accessorKey: "latency",
 		header: ({ column }) => (
 			<Button variant="ghost" onClick={() => column.toggleSorting(column.getIsSorted() === "asc")}>
@@ -96,22 +114,49 @@ export const createMCPColumns = (
 		},
 	},
 	{
-		id: "actions",
-		size: 72,
+		id: "virtual_key",
+		header: "Virtual Key",
+		size: 170,
 		cell: ({ row }) => {
-			const log = row.original;
-			return (
-				<Button
-					variant="outline"
-					size="icon"
-					className="text-destructive hover:bg-destructive/10 hover:text-destructive border-destructive/30"
-					onClick={() => void handleDelete(log)}
-					disabled={!hasDeleteAccess}
-					aria-label="Delete log"
-				>
-					<Trash2 />
-				</Button>
-			);
+			const value = row.original.virtual_key?.name ?? row.original.virtual_key_name ?? row.original.virtual_key_id;
+			return <div className="max-w-[180px] truncate font-mono text-xs">{value || "-"}</div>;
 		},
 	},
+	...(hasDeleteAccess
+		? [
+				{
+					id: "actions",
+					header: "",
+					size: 56,
+					cell: ({ row }: { row: Row<MCPToolLogEntry> }) => {
+						const log = row.original;
+						return (
+							<div className="flex justify-center">
+								<DropdownMenu>
+									<DropdownMenuTrigger asChild onClick={(event) => event.stopPropagation()}>
+										<Button variant="ghost" size="icon" data-testid="log-actions-btn" aria-label="Log actions" className="h-7 w-7">
+											<MoreHorizontal className="h-4 w-4" />
+										</Button>
+									</DropdownMenuTrigger>
+									<DropdownMenuContent align="end">
+										<DropdownMenuItem
+											variant="destructive"
+											className="cursor-pointer"
+											data-testid="log-delete-btn"
+											onClick={(event) => {
+												event.stopPropagation();
+												void handleDelete(log);
+											}}
+										>
+											<Trash2 className="h-4 w-4" />
+											Delete
+										</DropdownMenuItem>
+									</DropdownMenuContent>
+								</DropdownMenu>
+							</div>
+						);
+					},
+				},
+			]
+		: []),
 ];

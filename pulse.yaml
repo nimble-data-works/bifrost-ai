@@ -9,7 +9,8 @@ services:
     ignore: ["*_test.go"]
     kill_timeout: 10s
     proxy:
-      addr: ":${PORT}"
+      addr: ":${PORT:-8080}"
+      write_timeout: 900s
     healthcheck:
       path: /health
       interval: 2s

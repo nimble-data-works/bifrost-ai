@@ -20,7 +20,7 @@ func (request *GeminiGenerationRequest) ToBifrostImageGenerationRequest(ctx *sch
 
 	// Parse provider from model string (e.g., "openai/gpt-image-1" -> provider="openai", model="gpt-image-1")
 	// This allows cross-provider routing through the GenAI endpoint
-	provider, model := schemas.ParseModelString(request.Model, utils.CheckAndSetDefaultProvider(ctx, schemas.Gemini))
+	provider, model := schemas.ParseModelString(request.Model, "")
 
 	bifrostReq := &schemas.BifrostImageGenerationRequest{
 		Provider: provider,
@@ -94,6 +94,16 @@ func (request *GeminiGenerationRequest) ToBifrostImageGenerationRequest(ctx *sch
 		}
 	}
 
+	if request.GenerationConfig.ImageConfig != nil {
+		ic := request.GenerationConfig.ImageConfig
+		if strings.TrimSpace(ic.ImageSize) != "" || strings.TrimSpace(ic.AspectRatio) != "" {
+			size := convertImagenFormatToSize(&ic.ImageSize, &ic.AspectRatio)
+			if size != "" {
+				bifrostReq.Params.Size = &size
+			}
+		}
+	}
+
 	return bifrostReq
 }
 
@@ -104,7 +114,7 @@ func (request *GeminiGenerationRequest) ToBifrostImageEditRequest(ctx *schemas.B
 
 	// Parse provider from model string (e.g., "openai/gpt-image-1" -> provider="openai", model="gpt-image-1")
 	// This allows cross-provider routing through the GenAI endpoint
-	provider, model := schemas.ParseModelString(request.Model, utils.CheckAndSetDefaultProvider(ctx, schemas.Gemini))
+	provider, model := schemas.ParseModelString(request.Model, "")
 
 	bifrostReq := &schemas.BifrostImageEditRequest{
 		Provider: provider,
@@ -288,6 +298,16 @@ func (request *GeminiGenerationRequest) ToBifrostImageEditRequest(ctx *schemas.B
 		}
 	}
 
+	if request.GenerationConfig.ImageConfig != nil {
+		ic := request.GenerationConfig.ImageConfig
+		if strings.TrimSpace(ic.ImageSize) != "" || strings.TrimSpace(ic.AspectRatio) != "" {
+			size := convertImagenFormatToSize(&ic.ImageSize, &ic.AspectRatio)
+			if size != "" {
+				bifrostReq.Params.Size = &size
+			}
+		}
+	}
+
 	return bifrostReq
 }
 
@@ -394,6 +414,8 @@ func ToGeminiImageGenerationRequest(bifrostReq *schemas.BifrostImageGenerationRe
 		return nil
 	}
 
+	bifrostReq.Model = NormalizeModelName(bifrostReq.Model)
+
 	// Create the base Gemini generation request
 	geminiReq := &GeminiGenerationRequest{
 		Model: bifrostReq.Model,
@@ -406,15 +428,18 @@ func ToGeminiImageGenerationRequest(bifrostReq *schemas.BifrostImageGenerationRe
 	// Convert parameters to generation config
 	if bifrostReq.Params != nil {
 
-		// Handle size conversion
+		// Prefer explicit aspect_ratio; fall back to deriving aspect ratio + resolution from size.
+		imageConfig := &GeminiImageConfig{}
 		if bifrostReq.Params.Size != nil && strings.ToLower(*bifrostReq.Params.Size) != "auto" {
 			aspectRatio, imageSize := utils.ConvertSizeToAspectRatioAndResolution(*bifrostReq.Params.Size)
-			if imageSize != "" && aspectRatio != "" {
-				geminiReq.GenerationConfig.ImageConfig = &GeminiImageConfig{
-					ImageSize:   strings.ToLower(imageSize),
-					AspectRatio: aspectRatio,
-				}
-			}
+			imageConfig.AspectRatio = aspectRatio
+			imageConfig.ImageSize = imageSize
+		}
+		if bifrostReq.Params.AspectRatio != nil && *bifrostReq.Params.AspectRatio != "" {
+			imageConfig.AspectRatio = *bifrostReq.Params.AspectRatio
+		}
+		if imageConfig.AspectRatio != "" || imageConfig.ImageSize != "" {
+			geminiReq.GenerationConfig.ImageConfig = imageConfig
 		}
 
 		// Handle extra parameters
@@ -493,6 +518,8 @@ func ToImagenImageGenerationRequest(bifrostReq *schemas.BifrostImageGenerationRe
 		return nil
 	}
 
+	bifrostReq.Model = NormalizeModelName(bifrostReq.Model)
+
 	// Create instances array with prompt
 	prompt := bifrostReq.Input.Prompt
 	instances := []ImagenInstance{
@@ -515,12 +542,16 @@ func ToImagenImageGenerationRequest(bifrostReq *schemas.BifrostImageGenerationRe
 		if bifrostReq.Params.Size != nil && strings.ToLower(*bifrostReq.Params.Size) != "auto" {
 			aspectRatio, imageSize := utils.ConvertSizeToAspectRatioAndResolution(*bifrostReq.Params.Size)
 			if imageSize != "" {
-				imageSizeLower := strings.ToLower(imageSize)
-				req.Parameters.SampleImageSize = &imageSizeLower
+				req.Parameters.SampleImageSize = &imageSize
 			}
 			if aspectRatio != "" {
 				req.Parameters.AspectRatio = &aspectRatio
 			}
+		}
+
+		// Explicit aspect_ratio overrides the size-derived ratio.
+		if bifrostReq.Params.AspectRatio != nil && *bifrostReq.Params.AspectRatio != "" {
+			req.Parameters.AspectRatio = bifrostReq.Params.AspectRatio
 		}
 
 		// Handle output format conversion to mimeType
@@ -639,7 +670,6 @@ func convertOutputFormatToMimeType(outputFormat string) string {
 	}
 }
 
-
 // ToBifrostImageGenerationResponse converts an Imagen response to Bifrost format
 func (response *GeminiImagenResponse) ToBifrostImageGenerationResponse() *schemas.BifrostImageGenerationResponse {
 	if response == nil {
@@ -734,6 +764,8 @@ func ToGeminiImageEditRequest(bifrostReq *schemas.BifrostImageEditRequest) *Gemi
 		return nil
 	}
 
+	bifrostReq.Model = NormalizeModelName(bifrostReq.Model)
+
 	// Create the base Gemini generation request
 	geminiReq := &GeminiGenerationRequest{
 		Model: bifrostReq.Model,
@@ -744,6 +776,17 @@ func ToGeminiImageEditRequest(bifrostReq *schemas.BifrostImageEditRequest) *Gemi
 	// Convert parameters to generation config
 	if bifrostReq.Params != nil {
 		geminiReq.ExtraParams = bifrostReq.Params.ExtraParams
+
+		// Derive aspect ratio + resolution from size (edit params carry no typed aspect_ratio).
+		if bifrostReq.Params.Size != nil && strings.ToLower(*bifrostReq.Params.Size) != "auto" {
+			aspectRatio, imageSize := utils.ConvertSizeToAspectRatioAndResolution(*bifrostReq.Params.Size)
+			if aspectRatio != "" || imageSize != "" {
+				geminiReq.GenerationConfig.ImageConfig = &GeminiImageConfig{
+					ImageSize:   imageSize,
+					AspectRatio: aspectRatio,
+				}
+			}
+		}
 
 		// Handle extra parameters
 		if bifrostReq.Params.ExtraParams != nil {
@@ -803,6 +846,9 @@ func ToGeminiImageEditRequest(bifrostReq *schemas.BifrostImageEditRequest) *Gemi
 	}
 
 	for _, image := range bifrostReq.Input.Images {
+		if len(image.Image) == 0 {
+			continue
+		}
 		// Detect MIME type from image bytes
 		mimeType := http.DetectContentType(image.Image)
 		// Fallback to PNG if detection fails
@@ -927,6 +973,8 @@ func ToImagenImageEditRequest(bifrostReq *schemas.BifrostImageEditRequest) *Gemi
 		return nil
 	}
 
+	bifrostReq.Model = NormalizeModelName(bifrostReq.Model)
+
 	req := &GeminiImagenRequest{
 		Parameters: GeminiImagenParameters{},
 	}
@@ -1015,6 +1063,18 @@ func ToImagenImageEditRequest(bifrostReq *schemas.BifrostImageEditRequest) *Gemi
 		if bifrostReq.Params.N != nil {
 			req.Parameters.SampleCount = bifrostReq.Params.N
 		}
+
+		// Derive aspect ratio + resolution from size (edit params carry no typed aspect_ratio).
+		if bifrostReq.Params.Size != nil && strings.ToLower(*bifrostReq.Params.Size) != "auto" {
+			aspectRatio, imageSize := utils.ConvertSizeToAspectRatioAndResolution(*bifrostReq.Params.Size)
+			if imageSize != "" {
+				req.Parameters.SampleImageSize = &imageSize
+			}
+			if aspectRatio != "" {
+				req.Parameters.AspectRatio = &aspectRatio
+			}
+		}
+
 		if bifrostReq.Params.OutputFormat != nil {
 			mimeType := convertOutputFormatToMimeType(*bifrostReq.Params.OutputFormat)
 			if mimeType != "" {

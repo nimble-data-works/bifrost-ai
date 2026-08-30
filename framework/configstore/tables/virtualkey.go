@@ -24,18 +24,32 @@ func (TableVirtualKeyProviderConfigKey) TableName() string {
 
 // TableVirtualKeyProviderConfig represents a provider configuration for a virtual key
 type TableVirtualKeyProviderConfig struct {
-	ID            uint              `gorm:"primaryKey;autoIncrement" json:"id"`
-	VirtualKeyID  string            `gorm:"type:varchar(255);not null" json:"virtual_key_id"`
-	Provider      string            `gorm:"type:varchar(50);not null" json:"provider"`
-	Weight        *float64          `json:"weight"`
-	AllowedModels schemas.WhiteList `gorm:"type:text;serializer:json" json:"allowed_models"` // ["*"] allows all models; empty denies all (deny-by-default)
-	AllowAllKeys  bool              `gorm:"default:false" json:"allow_all_keys"`             // True means all keys allowed; false with empty Keys means no keys allowed (deny-by-default)
-	RateLimitID   *string           `gorm:"type:varchar(255);index" json:"rate_limit_id,omitempty"`
+	ID                uint              `gorm:"primaryKey;autoIncrement" json:"id"`
+	VirtualKeyID      string            `gorm:"type:varchar(255);not null" json:"virtual_key_id"`
+	Provider          string            `gorm:"type:varchar(50);not null" json:"provider"`
+	Weight            *float64          `json:"weight"`
+	AllowedModels     schemas.WhiteList `gorm:"type:text;serializer:json" json:"allowed_models"`     // ["*"] allows all models; empty denies all (deny-by-default)
+	BlacklistedModels schemas.BlackList `gorm:"type:text;serializer:json" json:"blacklisted_models"` // ["*"] blocks all models; empty blocks none
+	AllowAllKeys      bool              `gorm:"default:false" json:"allow_all_keys"`                 // True means all keys allowed; false with empty Keys means no keys allowed (deny-by-default)
+	RateLimitID       *string           `gorm:"type:varchar(255);index" json:"rate_limit_id,omitempty"`
 
 	// Relationships
 	RateLimit *TableRateLimit `gorm:"foreignKey:RateLimitID;onDelete:CASCADE" json:"rate_limit,omitempty"`
 	Budgets   []TableBudget   `gorm:"foreignKey:ProviderConfigID;constraint:OnDelete:CASCADE" json:"budgets,omitempty"`              // Multiple budgets with different reset intervals
 	Keys      []TableKey      `gorm:"many2many:governance_virtual_key_provider_config_keys;constraint:OnDelete:CASCADE" json:"keys"` // Empty means all keys allowed for this provider
+
+	// ModelBudgets carries per-model budgets/rate-limits under this provider for serialization
+	// only. They live in VK-scoped model configs (the source of truth), not this table; the
+	// handler hydrates this field when returning a VK so the sheet can render/edit them.
+	ModelBudgets []VKProviderModelBudget `gorm:"-" json:"model_budgets,omitempty"`
+}
+
+// VKProviderModelBudget is one per-model budget/rate-limit group under a VK provider config,
+// used purely for serialization (reverse-mapped from a VK-scoped model config).
+type VKProviderModelBudget struct {
+	ModelName string          `json:"model_name"`
+	Budgets   []TableBudget   `json:"budgets,omitempty"`
+	RateLimit *TableRateLimit `json:"rate_limit,omitempty"`
 }
 
 // TableName sets the table name for each model
@@ -77,30 +91,39 @@ func (pc *TableVirtualKeyProviderConfig) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// BeforeSave validates WhiteList fields before GORM persists the record.
+// BeforeSave validates WhiteList and BlackList fields before GORM persists the record.
 func (pc *TableVirtualKeyProviderConfig) BeforeSave(tx *gorm.DB) error {
 	if err := pc.AllowedModels.Validate(); err != nil {
 		return fmt.Errorf("invalid allowed_models: %w", err)
 	}
+	if err := pc.BlacklistedModels.Validate(); err != nil {
+		return fmt.Errorf("invalid blacklisted_models: %w", err)
+	}
 	return nil
 }
 
-// MarshalJSON custom marshaller to ensure AllowedModels is always an array (never null)
+// MarshalJSON custom marshaller to ensure AllowedModels and BlacklistedModels are always arrays (never null)
 func (pc TableVirtualKeyProviderConfig) MarshalJSON() ([]byte, error) {
 	type Alias TableVirtualKeyProviderConfig
 
-	// Ensure AllowedModels is an empty slice instead of nil
+	// Ensure arrays are empty slices instead of nil
 	allowedModels := pc.AllowedModels
 	if allowedModels == nil {
 		allowedModels = []string{}
 	}
+	blacklistedModels := pc.BlacklistedModels
+	if blacklistedModels == nil {
+		blacklistedModels = []string{}
+	}
 
 	return json.Marshal(&struct {
 		Alias
-		AllowedModels []string `json:"allowed_models"`
+		AllowedModels     []string `json:"allowed_models"`
+		BlacklistedModels []string `json:"blacklisted_models"`
 	}{
-		Alias:         Alias(pc),
-		AllowedModels: allowedModels,
+		Alias:             Alias(pc),
+		AllowedModels:     allowedModels,
+		BlacklistedModels: blacklistedModels,
 	})
 }
 
@@ -112,11 +135,10 @@ func (pc *TableVirtualKeyProviderConfig) AfterFind(tx *gorm.DB) error {
 			key := &pc.Keys[i]
 
 			// Clear the actual API key value
-			key.Value = *schemas.NewEnvVar("")
+			key.Value = *schemas.NewSecretVar("")
 
 			// Clear all Azure-related sensitive fields
 			key.AzureEndpoint = nil
-			key.AzureAPIVersion = nil
 			key.AzureClientID = nil
 			key.AzureClientSecret = nil
 			key.AzureTenantID = nil
@@ -140,6 +162,16 @@ func (pc *TableVirtualKeyProviderConfig) AfterFind(tx *gorm.DB) error {
 			key.BedrockExternalID = nil
 			key.BedrockRoleSessionName = nil
 			key.BedrockKeyConfig = nil
+
+			// Clear all Bedrock Mantle-related sensitive fields
+			key.BedrockMantleAccessKey = nil
+			key.BedrockMantleSecretKey = nil
+			key.BedrockMantleSessionToken = nil
+			key.BedrockMantleRegion = nil
+			key.BedrockMantleRoleARN = nil
+			key.BedrockMantleExternalID = nil
+			key.BedrockMantleRoleSessionName = nil
+			key.BedrockMantleKeyConfig = nil
 
 			pc.Keys[i] = *key
 		}
@@ -182,20 +214,16 @@ func (mc *TableVirtualKeyMCPConfig) UnmarshalJSON(data []byte) error {
 		Alias
 		MCPClientName string `json:"mcp_client_name"` // Config file format: MCP client name
 	}
-
 	var temp TempMCPConfig
 	if err := json.Unmarshal(data, &temp); err != nil {
 		return err
 	}
-
 	// Copy all standard fields
 	*mc = TableVirtualKeyMCPConfig(temp.Alias)
-
 	// Capture mcp_client_name for later resolution to MCPClientID
 	if temp.MCPClientName != "" {
 		mc.MCPClientName = temp.MCPClientName
 	}
-
 	return nil
 }
 
@@ -204,22 +232,30 @@ type TableVirtualKey struct {
 	ID              string                          `gorm:"primaryKey;type:varchar(255)" json:"id"`
 	Name            string                          `gorm:"uniqueIndex:idx_virtual_key_name;type:varchar(255);not null" json:"name"`
 	Description     string                          `gorm:"type:text" json:"description,omitempty"`
-	Value           string                          `gorm:"uniqueIndex:idx_virtual_key_value;type:text;not null" json:"value"` // The virtual key value
-	IsActive        bool                            `gorm:"default:true" json:"is_active"`
+	Value           schemas.SecretVar               `gorm:"uniqueIndex:idx_virtual_key_value;type:text;not null" json:"value"`
+	IsActive        *bool                           `gorm:"default:true" json:"is_active,omitempty"`                                     // Nil means true (DB default); false means inactive
+	ExpiresAt       *time.Time                      `gorm:"type:timestamp;null" json:"expires_at,omitempty"`                             // Optional expiry; nil means never expires
 	ProviderConfigs []TableVirtualKeyProviderConfig `gorm:"foreignKey:VirtualKeyID;constraint:OnDelete:CASCADE" json:"provider_configs"` // Empty means no providers allowed (deny-by-default)
 	MCPConfigs      []TableVirtualKeyMCPConfig      `gorm:"foreignKey:VirtualKeyID;constraint:OnDelete:CASCADE" json:"mcp_configs"`
 
 	// Foreign key relationships (mutually exclusive: either TeamID or CustomerID, not both)
-	TeamID          *string `gorm:"type:varchar(255);index" json:"team_id,omitempty"`
-	CustomerID      *string `gorm:"type:varchar(255);index" json:"customer_id,omitempty"`
-	RateLimitID     *string `gorm:"type:varchar(255);index" json:"rate_limit_id,omitempty"`
-	CalendarAligned bool    `gorm:"default:false" json:"calendar_aligned"` // When true, all budgets under this VK reset at clean calendar boundaries
+	TeamID      *string `gorm:"type:varchar(255);index" json:"team_id,omitempty"`
+	CustomerID  *string `gorm:"type:varchar(255);index" json:"customer_id,omitempty"`
+	RateLimitID *string `gorm:"type:varchar(255);index" json:"rate_limit_id,omitempty"`
+
+	CalendarAligned bool `gorm:"default:false" json:"calendar_aligned"`
 
 	// Relationships
 	Team      *TableTeam      `gorm:"foreignKey:TeamID" json:"team,omitempty"`
 	Customer  *TableCustomer  `gorm:"foreignKey:CustomerID" json:"customer,omitempty"`
 	RateLimit *TableRateLimit `gorm:"foreignKey:RateLimitID;onDelete:CASCADE" json:"rate_limit,omitempty"`
 	Budgets   []TableBudget   `gorm:"foreignKey:VirtualKeyID;constraint:OnDelete:CASCADE" json:"budgets,omitempty"` // Multiple budgets with different reset intervals
+
+	// IsAccessProfileManaged is a read-only, computed flag (never persisted): true when
+	// the VK is governed by an access profile, so the UI can lock edits and show the
+	// managed-key notice without a separate, differently-gated access-profile lookup.
+	// Populated on the governance read paths from the external resolver; false in OSS.
+	IsAccessProfileManaged bool `gorm:"-" json:"is_access_profile_managed,omitempty"`
 
 	// Config hash is used to detect the changes synced from config.json file
 	// Every time we sync the config.json file, we will update the config hash
@@ -228,12 +264,56 @@ type TableVirtualKey struct {
 	EncryptionStatus string `gorm:"type:varchar(20);default:'plain_text'" json:"-"`
 	ValueHash        string `gorm:"type:varchar(64);index:idx_virtual_key_value_hash,unique" json:"-"`
 
+	CreatedByUserID *string `gorm:"type:varchar(255);index:idx_virtual_key_created_by" json:"created_by_user_id,omitempty"`
+
 	CreatedAt time.Time `gorm:"index;not null" json:"created_at"`
 	UpdatedAt time.Time `gorm:"index;not null" json:"updated_at"`
 }
 
 // TableName sets the table name for each model
 func (TableVirtualKey) TableName() string { return "governance_virtual_keys" }
+
+// IsActiveValue returns the effective IsActive bool, treating nil as true (DB default).
+func (vk *TableVirtualKey) IsActiveValue() bool {
+	if vk == nil {
+		return false
+	}
+	if vk.IsActive == nil {
+		return true
+	}
+	return *vk.IsActive
+}
+
+// VaultPathKey implements schemas.VaultPathKeyer so vault callbacks can compute the
+// vault base path for this model automatically.
+func (vk *TableVirtualKey) VaultPathKey() string { return vk.ID }
+
+// VaultStoreSelfManaged marks TableVirtualKey as storing its own vault secrets from
+// within BeforeSave, so the global vault callback skips it.
+func (vk *TableVirtualKey) VaultStoreSelfManaged() {}
+
+// MarshalJSON serializes TableVirtualKey with Value emitted as a resolved plain string,
+// never as a SecretVar object. This ensures all REST API responses return "bfvk-xxx"
+// rather than {"value":"bfvk-xxx","type":"plain_text"}.
+func (vk TableVirtualKey) MarshalJSON() ([]byte, error) {
+	type Alias TableVirtualKey
+	return json.Marshal(&struct {
+		Alias
+		Value string `json:"value"`
+	}{
+		Alias: Alias(vk),
+		Value: vk.Value.GetValue(),
+	})
+}
+
+// IsExpiredAt reports whether the virtual key has passed its expiry.
+// now == expires_at is treated as expired; nil ExpiresAt means never expires.
+func (vk *TableVirtualKey) IsExpiredAt(now time.Time) bool {
+	if vk == nil || vk.ExpiresAt == nil {
+		return false
+	}
+	return !now.UTC().Before(vk.ExpiresAt.UTC())
+}
 
 // BeforeSave is a GORM hook that enforces mutual exclusion (team vs customer), computes
 // a SHA-256 hash of the plaintext value for indexed lookups, and encrypts the virtual key
@@ -244,12 +324,23 @@ func (vk *TableVirtualKey) BeforeSave(tx *gorm.DB) error {
 		return fmt.Errorf("virtual key cannot belong to both team and customer")
 	}
 
-	// Hash must be computed before encryption (from plaintext value)
-	if vk.Value != "" {
-		vk.ValueHash = encrypt.HashSHA256(vk.Value)
+	// Hash must be computed before encryption (from plaintext value).
+	if vk.Value.IsSet() {
+		resolved := vk.Value.GetValue()
+		if resolved == "" {
+			return fmt.Errorf("virtual key %s: env/vault ref %q could not be resolved", vk.ID, vk.Value.GetRawRef())
+		}
+		vk.ValueHash = encrypt.HashSHA256(resolved)
 	}
-	if encrypt.IsEnabled() && vk.Value != "" {
-		if err := encryptString(&vk.Value); err != nil {
+	// Store plaintext SecretVar into vault and rewrite to vault ref before encrypting.
+	if schemas.VaultStoreWriteEnabled() {
+		base := schemas.VaultBasePath(vk.TableName(), vk.VaultPathKey())
+		if err := schemas.StoreOwnedVaultSecretVars(tx.Statement.Context, base, vk); err != nil {
+			return fmt.Errorf("failed to store virtual key secrets to vault: %w", err)
+		}
+	}
+	if encrypt.IsEnabled() && vk.Value.IsSet() {
+		if err := encryptSecretVar(&vk.Value); err != nil {
 			return fmt.Errorf("failed to encrypt virtual key value: %w", err)
 		}
 		vk.EncryptionStatus = EncryptionStatusEncrypted
@@ -257,12 +348,22 @@ func (vk *TableVirtualKey) BeforeSave(tx *gorm.DB) error {
 	return nil
 }
 
-// AfterFind is a GORM hook that decrypts the virtual key value after reading from the database.
+// AfterFind is a GORM hook that decrypts the virtual key value after reading
+// from the database and propagates VK-level calendar_aligned down to owned
+// budgets / rate_limit and to each provider config's budgets / rate_limit.
+// The reset path reads the stamped value; Update*InMemory paths re-stamp on
+// every VK update.
 func (vk *TableVirtualKey) AfterFind(tx *gorm.DB) error {
-	if vk.EncryptionStatus == EncryptionStatusEncrypted {
-		if err := decryptString(&vk.Value); err != nil {
+	switch vk.EncryptionStatus {
+	case EncryptionStatusEncrypted:
+		if err := decryptSecretVar(&vk.Value); err != nil {
 			return fmt.Errorf("failed to decrypt virtual key value: %w", err)
 		}
+	}
+	StampCalendarAlignment(vk.CalendarAligned, vk.Budgets, vk.RateLimit)
+	for i := range vk.ProviderConfigs {
+		pc := &vk.ProviderConfigs[i]
+		StampCalendarAlignment(vk.CalendarAligned, pc.Budgets, pc.RateLimit)
 	}
 	return nil
 }

@@ -1,6 +1,7 @@
 package anthropic
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 
@@ -15,7 +16,7 @@ func TestWebSearch_OutputItemAdded_StoresID(t *testing.T) {
 
 	const itemID = "toolu_ws_storesid_test"
 
-	ctx, cancel := schemas.NewBifrostContextWithCancel(nil)
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
 	defer cancel()
 
 	bifrostResp := &schemas.BifrostResponsesStreamResponse{
@@ -64,7 +65,7 @@ func TestWebSearch_FunctionCallArgumentsDelta_Skipped(t *testing.T) {
 
 	const itemID = "toolu_ws_skip_test"
 
-	ctx, cancel := schemas.NewBifrostContextWithCancel(nil)
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
 	defer cancel()
 
 	// Pre-seed per-request state as if output_item.added already fired
@@ -74,8 +75,8 @@ func TestWebSearch_FunctionCallArgumentsDelta_Skipped(t *testing.T) {
 	partial := `{"query": "world news"`
 	bifrostResp := &schemas.BifrostResponsesStreamResponse{
 		Type:        schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta,
-		OutputIndex: schemas.Ptr(0),
-		ItemID:      schemas.Ptr(itemID),
+		OutputIndex: new(0),
+		ItemID:      new(itemID),
 		Delta:       &partial,
 	}
 
@@ -95,7 +96,7 @@ func TestWebSearch_OutputItemDone_GeneratesSyntheticDeltas(t *testing.T) {
 
 	const itemID = "toolu_ws_synth_test"
 
-	ctx, cancel := schemas.NewBifrostContextWithCancel(nil)
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
 	defer cancel()
 
 	// Pre-seed per-request state as if output_item.added already fired
@@ -174,7 +175,7 @@ func TestWebSearch_FullFlow_AnyUserAgent(t *testing.T) {
 
 	const itemID = "toolu_ws_fullflow_test"
 
-	ctx, cancel := schemas.NewBifrostContextWithCancel(nil)
+	ctx, cancel := schemas.NewBifrostContextWithCancel(context.Background())
 	defer cancel()
 
 	var allEvents []*AnthropicStreamEvent
@@ -266,5 +267,41 @@ func TestWebSearch_FullFlow_AnyUserAgent(t *testing.T) {
 	}
 	if got["query"] != "latest AI news" {
 		t.Errorf("reconstructed query = %v, want %q", got["query"], "latest AI news")
+	}
+}
+
+// TestServerSearchTools_VersionRecognition guards the request converter against a
+// newer version-dated web_search / web_fetch tool type being silently downgraded to
+// a client function tool. convertAnthropicToolToBifrost matches these by prefix
+// (mirroring the unmarshaler and the chat path), so any current or future dated
+// version must map to the neutral server-tool type. Anti-vacuous: the future-dated
+// entries (…20260318) fall through to ResponsesToolTypeFunction before the fix.
+func TestServerSearchTools_VersionRecognition(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		toolType string
+		want     schemas.ResponsesToolType
+	}{
+		// web_search: known versions + a future-dated one.
+		{"web_search_20250305", schemas.ResponsesToolTypeWebSearch},
+		{"web_search_20260209", schemas.ResponsesToolTypeWebSearch},
+		{"web_search_20260318", schemas.ResponsesToolTypeWebSearch},
+		// web_fetch: known versions + the reported 20260318.
+		{"web_fetch_20250910", schemas.ResponsesToolTypeWebFetch},
+		{"web_fetch_20260209", schemas.ResponsesToolTypeWebFetch},
+		{"web_fetch_20260309", schemas.ResponsesToolTypeWebFetch},
+		{"web_fetch_20260318", schemas.ResponsesToolTypeWebFetch},
+	}
+	for _, c := range cases {
+		t.Run(c.toolType, func(t *testing.T) {
+			in := &AnthropicTool{Type: schemas.Ptr(AnthropicToolType(c.toolType)), Name: "web_fetch"}
+			neutral := convertAnthropicToolToBifrost(in)
+			if neutral == nil {
+				t.Fatalf("%s: convertAnthropicToolToBifrost returned nil", c.toolType)
+			}
+			if neutral.Type != c.want {
+				t.Errorf("%s: neutral tool type = %q, want %q (must not fall through to a client function tool)", c.toolType, neutral.Type, c.want)
+			}
+		})
 	}
 }

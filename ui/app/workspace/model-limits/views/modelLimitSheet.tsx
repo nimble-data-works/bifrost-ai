@@ -3,13 +3,20 @@ import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage } from "
 import { Label } from "@/components/ui/label";
 import { ModelMultiselect } from "@/components/ui/modelMultiselect";
 import NumberAndSelect from "@/components/ui/numberAndSelect";
+import BudgetUsageResetDialog from "@/components/ui/budgetUsageResetDialog";
+import { useBudgetUsageResetPrompt } from "@/hooks/useBudgetUsageResetPrompt";
+import MultiBudgetLines from "@/components/ui/multibudgets";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { DottedSeparator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { resetDurationOptions } from "@/lib/constants/governance";
+import { budgetSignature } from "@/lib/utils/governance";
 import { RenderProviderIcon } from "@/lib/constants/icons";
 import { ProviderLabels, ProviderName } from "@/lib/constants/logs";
+import { getModelLimitScope, getModelLimitScopes } from "@/lib/registries/modelLimitScopes";
+// Side-effect import: pulls in downstream scope registrations (e.g. enterprise
+// registers "user" + user picker). The OSS-build fallback is an empty module.
+import "@enterprise/lib/registrations/modelLimitScopes";
 import {
 	getErrorMessage,
 	useCreateModelConfigMutation,
@@ -32,16 +39,31 @@ interface ModelLimitSheetProps {
 	onCancel: () => void;
 }
 
-const formSchema = z.object({
-	modelName: z.string().min(1, "Model name is required"),
-	provider: z.string().optional(),
-	budgetMaxLimit: z.number().nonnegative().optional(),
-	budgetResetDuration: z.string().optional(),
-	tokenMaxLimit: z.number().int().nonnegative().optional(),
-	tokenResetDuration: z.string().optional(),
-	requestMaxLimit: z.number().int().nonnegative().optional(),
-	requestResetDuration: z.string().optional(),
-});
+const formSchema = z
+	.object({
+		modelName: z.string().min(1, "Model name is required"),
+		provider: z.string().optional(),
+		scope: z.string().optional(),
+		scopeId: z.string().optional(),
+		budgets: z
+			.array(
+				z.object({
+					id: z.string().optional(),
+					max_limit: z.number().nonnegative().optional(),
+					reset_duration: z.string().optional(),
+					reset_config: z.object({ quarter_start_month: z.number().int().min(1).max(12).optional() }).optional(),
+				}),
+			)
+			.optional(),
+		tokenMaxLimit: z.number().int().nonnegative().optional(),
+		tokenResetDuration: z.string().optional(),
+		requestMaxLimit: z.number().int().nonnegative().optional(),
+		requestResetDuration: z.string().optional(),
+	})
+	.refine((data) => data.scope !== "virtual_key" || !!data.scopeId, {
+		message: "Virtual key is required for the Virtual Key scope",
+		path: ["scopeId"],
+	});
 
 type FormData = z.infer<typeof formSchema>;
 
@@ -62,6 +84,8 @@ export default function ModelLimitSheet({ modelConfig, onSave, onCancel }: Model
 
 	const { data: providersData } = useGetProvidersQuery();
 	const [createModelConfig, { isLoading: isCreating }] = useCreateModelConfigMutation();
+	// Defers the save until the operator says whether to clear accumulated spend.
+	const resetPrompt = useBudgetUsageResetPrompt<FormData>();
 	const [updateModelConfig, { isLoading: isUpdating }] = useUpdateModelConfigMutation();
 	const [getModels] = useLazyGetModelsQuery();
 	const isLoading = isCreating || isUpdating;
@@ -95,8 +119,14 @@ export default function ModelLimitSheet({ modelConfig, onSave, onCancel }: Model
 		defaultValues: {
 			modelName: modelConfig?.model_name || "",
 			provider: modelConfig?.provider || "",
-			budgetMaxLimit: modelConfig?.budget?.max_limit ?? undefined,
-			budgetResetDuration: modelConfig?.budget?.reset_duration || "1M",
+			scope: modelConfig?.scope || "global",
+			scopeId: modelConfig?.scope_id || "",
+			budgets: (modelConfig?.budgets ?? []).map((b) => ({
+				id: b.id,
+				max_limit: b.max_limit,
+				reset_duration: b.reset_duration,
+				reset_config: b.reset_config,
+			})),
 			tokenMaxLimit: modelConfig?.rate_limit?.token_max_limit ?? undefined,
 			tokenResetDuration: modelConfig?.rate_limit?.token_reset_duration || "1h",
 			requestMaxLimit: modelConfig?.rate_limit?.request_max_limit ?? undefined,
@@ -104,10 +134,15 @@ export default function ModelLimitSheet({ modelConfig, onSave, onCancel }: Model
 		},
 	});
 
+	const watchedBudgets = form.watch("budgets");
 	const hasAnyLimit =
-		(form.watch("budgetMaxLimit") !== undefined && form.watch("budgetMaxLimit") !== null) ||
+		(watchedBudgets?.some((b) => b.max_limit !== undefined && b.max_limit !== null) ?? false) ||
 		(form.watch("tokenMaxLimit") !== undefined && form.watch("tokenMaxLimit") !== null) ||
 		(form.watch("requestMaxLimit") !== undefined && form.watch("requestMaxLimit") !== null);
+
+	useEffect(() => {
+		if (hasAnyLimit) form.clearErrors("root");
+	}, [hasAnyLimit, form]);
 
 	useEffect(() => {
 		if (modelConfig) {
@@ -118,8 +153,14 @@ export default function ModelLimitSheet({ modelConfig, onSave, onCancel }: Model
 			form.reset({
 				modelName: modelConfig.model_name || "",
 				provider: modelConfig.provider || "",
-				budgetMaxLimit: modelConfig.budget?.max_limit ?? undefined,
-				budgetResetDuration: modelConfig.budget?.reset_duration || "1M",
+				scope: modelConfig.scope || "global",
+				scopeId: modelConfig.scope_id || "",
+				budgets: (modelConfig.budgets ?? []).map((b) => ({
+					id: b.id,
+					max_limit: b.max_limit,
+					reset_duration: b.reset_duration,
+					reset_config: b.reset_config,
+				})),
 				tokenMaxLimit: modelConfig.rate_limit?.token_max_limit ?? undefined,
 				tokenResetDuration: modelConfig.rate_limit?.token_reset_duration || "1h",
 				requestMaxLimit: modelConfig.rate_limit?.request_max_limit ?? undefined,
@@ -128,32 +169,63 @@ export default function ModelLimitSheet({ modelConfig, onSave, onCancel }: Model
 		}
 	}, [modelConfig, form]);
 
+	// A budget config change on an existing limit is when clearing accumulated
+	// spend becomes a meaningful choice; creating one has no usage to reset.
+	// Compared without ids on purpose: form rows carry none while persisted rows do,
+	// so including them would report a change on every save. The shared signature
+	// folds in the fiscal quarter, which a limit-and-duration comparison misses -
+	// moving Q1 from April to July reschedules the reset without touching either.
+	const budgetsChanged = (data: FormData) => {
+		if (!isEditing || !modelConfig) return false;
+		const next = (data.budgets ?? [])
+			.filter((b) => b.max_limit !== undefined && b.max_limit !== null)
+			.map((b) => ({ max_limit: b.max_limit, reset_duration: b.reset_duration, reset_config: b.reset_config }));
+		const current = (modelConfig.budgets ?? []).map((b) => ({
+			max_limit: b.max_limit ?? undefined,
+			reset_duration: b.reset_duration,
+			reset_config: b.reset_config,
+		}));
+		return budgetSignature(next) !== budgetSignature(current);
+	};
+
 	const onSubmit = async (data: FormData) => {
 		if (!canSubmit) {
 			toast.error("You don't have permission to perform this action");
 			return;
 		}
 
+		if (budgetsChanged(data)) {
+			resetPrompt.ask(data);
+			return;
+		}
+		await saveModelLimit(data, false);
+	};
+
+	const saveModelLimit = async (data: FormData, resetBudgetUsage: boolean) => {
+		if (!hasAnyLimit) {
+			form.setError("root", { message: "At least one budget or rate limit is required" });
+			return;
+		}
+
 		try {
 			const provider = data.provider && data.provider.trim() !== "" ? data.provider : undefined;
 
+			// Full desired set of budgets (kept lines with a max_limit). For updates this is
+			// reconciled server-side; an empty array removes all budgets.
+			const budgetsPayload = (data.budgets ?? [])
+				.filter((b) => b.max_limit !== undefined && b.max_limit !== null)
+				.map((b) => ({
+					id: b.id,
+					max_limit: b.max_limit as number,
+					reset_duration: b.reset_duration || "1M",
+					reset_config: b.reset_config,
+				}));
+
 			if (isEditing && modelConfig) {
-				const hadBudget = !!modelConfig.budget;
-				const hasBudget = data.budgetMaxLimit !== undefined && data.budgetMaxLimit !== null;
 				const hadRateLimit = !!modelConfig.rate_limit;
 				const hasRateLimit =
 					(data.tokenMaxLimit !== undefined && data.tokenMaxLimit !== null) ||
 					(data.requestMaxLimit !== undefined && data.requestMaxLimit !== null);
-
-				let budgetPayload: { max_limit?: number; reset_duration?: string } | undefined;
-				if (hasBudget) {
-					budgetPayload = {
-						max_limit: data.budgetMaxLimit,
-						reset_duration: data.budgetResetDuration || "1M",
-					};
-				} else if (hadBudget) {
-					budgetPayload = {};
-				}
 
 				let rateLimitPayload:
 					| {
@@ -180,22 +252,24 @@ export default function ModelLimitSheet({ modelConfig, onSave, onCancel }: Model
 					data: {
 						model_name: data.modelName,
 						provider: provider,
-						budget: budgetPayload,
+						budgets: budgetsPayload,
 						rate_limit: rateLimitPayload,
+						// Only sent when the operator explicitly chose to clear spend.
+						reset_budget_usage: resetBudgetUsage || undefined,
 					},
 				}).unwrap();
-				toast.success("Model limit updated successfully");
+				toast.success("Limit updated successfully");
 			} else {
 				await createModelConfig({
 					model_name: data.modelName,
 					provider,
-					budget:
-						data.budgetMaxLimit !== undefined && data.budgetMaxLimit !== null
-							? {
-									max_limit: data.budgetMaxLimit,
-									reset_duration: data.budgetResetDuration || "1M",
-								}
-							: undefined,
+					scope: data.scope || "global",
+					// Any scope with a registered PickerComponent carries a target;
+					// global (no picker) sends no scope_id. Mirrors the registry
+					// shape, so adding a new scope (e.g. enterprise's "user")
+					// doesn't need a branch here.
+					scope_id: getModelLimitScope(data.scope || "global")?.PickerComponent ? data.scopeId : undefined,
+					budgets: budgetsPayload.length > 0 ? budgetsPayload : undefined,
 					rate_limit:
 						(data.tokenMaxLimit !== undefined && data.tokenMaxLimit !== null) ||
 						(data.requestMaxLimit !== undefined && data.requestMaxLimit !== null)
@@ -209,7 +283,7 @@ export default function ModelLimitSheet({ modelConfig, onSave, onCancel }: Model
 								}
 							: undefined,
 				}).unwrap();
-				toast.success("Model limit created successfully");
+				toast.success("Limit created successfully");
 			}
 
 			onSave();
@@ -221,7 +295,7 @@ export default function ModelLimitSheet({ modelConfig, onSave, onCancel }: Model
 	return (
 		<Sheet open={isOpen} onOpenChange={(open) => !open && handleClose()}>
 			<SheetContent
-				className="flex w-full flex-col overflow-x-hidden p-8"
+				className="flex w-full flex-col overflow-x-hidden pt-4"
 				onInteractOutside={(e) => {
 					if (isEditing ? form.formState.isDirty : !!form.watch("modelName") || hasAnyLimit) e.preventDefault();
 				}}
@@ -230,16 +304,16 @@ export default function ModelLimitSheet({ modelConfig, onSave, onCancel }: Model
 				}}
 				data-testid="model-limit-sheet"
 			>
-				<SheetHeader className="flex flex-col items-start p-0">
-					<SheetTitle>{isEditing ? "Edit Model Limit" : "Create Model Limit"}</SheetTitle>
+				<SheetHeader className="flex flex-col items-start p-0 px-4 py-4 md:px-8" headerClassName="mb-0 sticky -top-4 bg-card z-10">
+					<SheetTitle>{isEditing ? "Edit Limit" : "Create Limit"}</SheetTitle>
 					<SheetDescription>
-						{isEditing ? "Update budget and rate limit configuration." : "Set up budget and rate limits for a model."}
+						{isEditing ? "Update budget and rate limit configuration." : "Set up budget and rate limits for a scope."}
 					</SheetDescription>
 				</SheetHeader>
 
 				<Form {...form}>
 					<form onSubmit={form.handleSubmit(onSubmit)} className="flex h-full flex-col gap-6">
-						<div className="space-y-4">
+						<div className="grow space-y-4 px-4 md:px-8">
 							{/* Provider */}
 							<FormField
 								control={form.control}
@@ -290,46 +364,118 @@ export default function ModelLimitSheet({ modelConfig, onSave, onCancel }: Model
 									<FormItem>
 										<FormLabel>Model Name</FormLabel>
 										<FormControl>
-											<div data-testid="model-limit-model-select">
-												<ModelMultiselect
-													provider={form.watch("provider") || undefined}
-													value={field.value}
-													onChange={field.onChange}
-													placeholder="Search for a model..."
-													isSingleSelect
-													loadModelsOnEmptyProvider="base_models"
-													disabled={isEditing}
-												/>
-											</div>
+											{isEditing ? (
+												<Select value={field.value} disabled>
+													<SelectTrigger className="w-full" data-testid="model-limit-model-select">
+														<SelectValue />
+													</SelectTrigger>
+													<SelectContent>
+														<SelectItem value={field.value}>{field.value === "*" ? "All Models" : field.value}</SelectItem>
+													</SelectContent>
+												</Select>
+											) : (
+												<div data-testid="model-limit-model-select">
+													<ModelMultiselect
+														provider={form.watch("provider") || undefined}
+														value={field.value}
+														onChange={field.onChange}
+														placeholder="Search for a model..."
+														isSingleSelect
+														loadModelsOnEmptyProvider="base_models"
+														allowAllOption
+													/>
+												</div>
+											)}
 										</FormControl>
 										<FormMessage />
 									</FormItem>
 								)}
 							/>
 
+							{/* Scope */}
+							<FormField
+								control={form.control}
+								name="scope"
+								render={({ field }) => (
+									<FormItem>
+										<FormLabel>Scope</FormLabel>
+										<Select
+											value={field.value || "global"}
+											onValueChange={(value) => {
+												field.onChange(value);
+												// Reset the scope target when switching scopes
+												form.setValue("scopeId", "", { shouldDirty: true });
+											}}
+											disabled={isEditing}
+										>
+											<FormControl>
+												<SelectTrigger className="w-full" data-testid="model-limit-scope-select">
+													<SelectValue placeholder="Global" />
+												</SelectTrigger>
+											</FormControl>
+											<SelectContent>
+												{getModelLimitScopes().map((option) => (
+													<SelectItem key={option.value} value={option.value}>
+														{option.label}
+													</SelectItem>
+												))}
+											</SelectContent>
+										</Select>
+										<FormMessage />
+									</FormItem>
+								)}
+							/>
+
+							{/* Scope-target picker — driven by the scope registry.
+								Each non-global scope (virtual_key, user, …) registers its
+								own PickerComponent; we render whichever the current scope
+								provides. */}
+							{(() => {
+								const scopeEntry = getModelLimitScope(form.watch("scope") || "global");
+								const Picker = scopeEntry?.PickerComponent;
+								if (!Picker) return null;
+								return (
+									<FormField
+										control={form.control}
+										name="scopeId"
+										render={({ field }) => (
+											<FormItem>
+												<FormLabel>{scopeEntry.label}</FormLabel>
+												<FormControl>
+													<div data-testid="model-limit-scope-id-select">
+														<Picker
+															value={field.value || ""}
+															onChange={(v) => field.onChange(v ?? "")}
+															disabled={isEditing}
+															fallbackOption={
+																modelConfig?.scope === scopeEntry.value && modelConfig?.scope_id && modelConfig?.scope_name
+																	? { value: modelConfig.scope_id, label: modelConfig.scope_name }
+																	: null
+															}
+														/>
+													</div>
+												</FormControl>
+												<FormMessage />
+											</FormItem>
+										)}
+									/>
+								);
+							})()}
+
 							<DottedSeparator />
 
-							{/* Budget Configuration */}
+							{/* Budget Configuration (multi-budget) */}
 							<div className="space-y-4">
-								<Label className="text-sm font-medium">Budget</Label>
-								<FormField
-									control={form.control}
-									name="budgetMaxLimit"
-									render={({ field }) => (
-										<FormItem>
-											<NumberAndSelect
-												id="modelBudgetMaxLimit"
-												labelClassName="font-normal"
-												label="Maximum Spend (USD)"
-												value={field.value}
-												selectValue={form.watch("budgetResetDuration") || "1M"}
-												onChangeNumber={(value) => field.onChange(value)}
-												onChangeSelect={(value) => form.setValue("budgetResetDuration", value, { shouldDirty: true })}
-												options={resetDurationOptions}
-											/>
-											<FormMessage />
-										</FormItem>
-									)}
+								<MultiBudgetLines
+									data-testid="model-limit-budget-lines"
+									label="Budget"
+									lines={(form.watch("budgets") ?? []).map((b) => ({
+										id: b.id,
+										max_limit: b.max_limit,
+										reset_duration: b.reset_duration ?? "1M",
+										reset_config: b.reset_config,
+									}))}
+									onChange={(lines) => form.setValue("budgets", lines, { shouldDirty: true })}
 								/>
 							</div>
 
@@ -378,23 +524,24 @@ export default function ModelLimitSheet({ modelConfig, onSave, onCancel }: Model
 										</FormItem>
 									)}
 								/>
+								{form.formState.errors.root && <p className="text-destructive text-sm">{form.formState.errors.root.message}</p>}
 							</div>
 
 							{/* Current Usage Display (for editing) */}
-							{isEditing && (modelConfig?.budget || modelConfig?.rate_limit) && (
+							{isEditing && ((modelConfig?.budgets?.length ?? 0) > 0 || modelConfig?.rate_limit) && (
 								<>
 									<DottedSeparator />
 									<div className="space-y-3">
 										<Label className="text-sm font-medium">Current Usage</Label>
-										<div className="bg-muted/50 grid grid-cols-2 gap-4 rounded-lg p-4">
-											{modelConfig?.budget && (
-												<div className="space-y-1">
-													<p className="text-muted-foreground text-xs">Budget</p>
+										<div className="bg-muted/50 grid grid-cols-1 gap-4 rounded-lg p-4 md:grid-cols-2">
+											{(modelConfig?.budgets ?? []).map((b) => (
+												<div key={b.id} className="space-y-1">
+													<p className="text-muted-foreground text-xs">Budget ({b.reset_duration})</p>
 													<p className="text-sm font-medium">
-														${modelConfig.budget.current_usage.toFixed(2)} / ${modelConfig.budget.max_limit.toFixed(2)}
+														${b.current_usage.toFixed(2)} / ${b.max_limit.toFixed(2)}
 													</p>
 												</div>
-											)}
+											))}
 											{modelConfig?.rate_limit?.token_max_limit && (
 												<div className="space-y-1">
 													<p className="text-muted-foreground text-xs">Tokens</p>
@@ -420,59 +567,26 @@ export default function ModelLimitSheet({ modelConfig, onSave, onCancel }: Model
 						</div>
 
 						{/* Footer */}
-						<div className="py-4">
-							<div className="flex justify-end gap-3">
+						<div className="bg-card sticky bottom-0 shrink-0 border-t px-4 py-4 md:px-8">
+							<div className="flex items-center justify-end gap-3">
+								{!canSubmit && <p className="text-destructive text-sm">You don't have permission to perform this action</p>}
 								<Button type="button" variant="outline" onClick={handleClose}>
 									Cancel
 								</Button>
-								<TooltipProvider>
-									<Tooltip>
-										<TooltipTrigger asChild>
-											<span className="inline-block">
-												<Button
-													type="submit"
-													data-testid="model-limit-button-submit"
-													disabled={
-														isLoading ||
-														!form.formState.isDirty ||
-														!form.formState.isValid ||
-														!canSubmit ||
-														!form.watch("modelName") ||
-														!hasAnyLimit
-													}
-												>
-													{isLoading ? "Saving..." : isEditing ? "Save Changes" : "Create Limit"}
-												</Button>
-											</span>
-										</TooltipTrigger>
-										{(isLoading ||
-											!form.formState.isDirty ||
-											!form.formState.isValid ||
-											!canSubmit ||
-											!form.watch("modelName") ||
-											!hasAnyLimit) && (
-											<TooltipContent>
-												<p>
-													{!canSubmit
-														? "You don't have permission"
-														: isLoading
-															? "Saving..."
-															: !form.formState.isDirty
-																? "No changes made"
-																: !form.watch("modelName")
-																	? "Model name is required"
-																	: !hasAnyLimit
-																		? "At least one budget or rate limit is required"
-																		: "Please fix validation errors"}
-												</p>
-											</TooltipContent>
-										)}
-									</Tooltip>
-								</TooltipProvider>
+								<Button type="submit" data-testid="model-limit-button-submit" disabled={isLoading || !form.formState.isDirty || !canSubmit}>
+									{isLoading ? "Saving..." : isEditing ? "Save Changes" : "Create Limit"}
+								</Button>
 							</div>
 						</div>
 					</form>
 				</Form>
+				<BudgetUsageResetDialog
+					data-testid="model-limit-budget-reset-dialog"
+					ownerLabel="limit"
+					open={resetPrompt.isOpen}
+					onOpenChange={resetPrompt.setOpen}
+					onChoice={(resetUsage) => resetPrompt.resolve((data) => saveModelLimit(data, resetUsage))}
+				/>
 			</SheetContent>
 		</Sheet>
 	);

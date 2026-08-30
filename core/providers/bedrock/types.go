@@ -11,10 +11,27 @@ import (
 // DefaultBedrockRegion is the default region for Bedrock
 const DefaultBedrockRegion = "us-east-1"
 
-// bedrockSigningService is the SigV4 service name used when signing all Bedrock
-// API requests. AWS requires "bedrock" as the credential scope service for both
-// bedrock-runtime and bedrock-agent-runtime endpoints.
+// bedrockSigningService is the SigV4 service name for the standard Bedrock endpoints
+// (bedrock-runtime, bedrock-agent-runtime).
 const bedrockSigningService = "bedrock"
+
+// bedrockMantleSigningService is the SigV4 service name for the Bedrock Mantle endpoint
+// (bedrock-mantle.{region}.api.aws). AWS requires a distinct service name in the
+// credential scope; using "bedrock" will cause signature verification failures.
+const bedrockMantleSigningService = "bedrock-mantle"
+
+// bedrockService identifies an AWS endpoint service Bifrost dials. The value doubles as the
+// host prefix of the public regional endpoint. It is distinct from the SigV4 signing service
+// above: bedrock-runtime and bedrock-agent-runtime both sign as "bedrock".
+type bedrockService string
+
+const (
+	bedrockServiceRuntime      bedrockService = "bedrock-runtime"
+	bedrockServiceControlPlane bedrockService = "bedrock"
+	bedrockServiceMantle       bedrockService = "bedrock-mantle"
+	bedrockServiceAgentRuntime bedrockService = "bedrock-agent-runtime"
+	bedrockServiceS3           bedrockService = "s3"
+)
 
 const MinimumReasoningMaxTokens = 1
 const DefaultCompletionMaxTokens = 4096 // Only used for relative reasoning max token calculation - not passed in body by default
@@ -60,8 +77,19 @@ func (r *BedrockTextCompletionRequest) IsStreamingRequested() bool {
 	return r.Stream
 }
 
+// BedrockServiceTierType represents the processing tier for a Bedrock request.
+// See https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ServiceTier.html
+type BedrockServiceTierType string
+
+const (
+	BedrockServiceTierTypePriority BedrockServiceTierType = "priority"
+	BedrockServiceTierTypeDefault  BedrockServiceTierType = "default"
+	BedrockServiceTierTypeFlex     BedrockServiceTierType = "flex"
+	BedrockServiceTierTypeReserved BedrockServiceTierType = "reserved"
+)
+
 type BedrockServiceTier struct {
-	Type string `json:"type"` // Service tier type: "reserved" | "priority" | "default" | "flex"
+	Type BedrockServiceTierType `json:"type"`
 }
 
 // BedrockConverseRequest represents a Bedrock Converse API request
@@ -186,6 +214,9 @@ type BedrockContentBlock struct {
 	// Image content
 	Image *BedrockImageSource `json:"image,omitempty"`
 
+	// Video content
+	Video *BedrockVideoBlock `json:"video,omitempty"`
+
 	// Document content
 	Document *BedrockDocumentSource `json:"document,omitempty"`
 
@@ -204,8 +235,14 @@ type BedrockContentBlock struct {
 	// For Tool Call Result content
 	JSON json.RawMessage `json:"json,omitempty"`
 
+	// Search result content (only valid inside toolResult.content per AWS Converse API)
+	SearchResult *BedrockSearchResultBlock `json:"searchResult,omitempty"`
+
 	// Cache point for the content block
 	CachePoint *BedrockCachePoint `json:"cachePoint,omitempty"`
+
+	// Citations from nova_grounding — co-located with a text block in the same content block
+	CitationsContent *BedrockCitationsContent `json:"citationsContent,omitempty"`
 }
 
 type BedrockCachePointType string
@@ -217,6 +254,7 @@ const (
 // BedrockCachePoint represents a cache point for the content block
 type BedrockCachePoint struct {
 	Type BedrockCachePointType `json:"type"`
+	TTL  *string               `json:"ttl,omitempty"` // "5m" | "1h"; omitted = Bedrock default (5m)
 }
 
 // BedrockImageSource represents image content
@@ -225,9 +263,12 @@ type BedrockImageSource struct {
 	Source BedrockImageSourceData `json:"source"` // Required: Image source data
 }
 
-// BedrockImageSourceData represents the source of image data
+// BedrockImageSourceData represents the source of image data.
+// This is a tagged union — exactly one of Bytes or S3Location should be set.
+// See: https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ImageSource.html
 type BedrockImageSourceData struct {
-	Bytes *string `json:"bytes,omitempty"` // Base64-encoded image bytes
+	Bytes      *string            `json:"bytes,omitempty"`      // Base64-encoded image bytes
+	S3Location *BedrockS3Location `json:"s3Location,omitempty"` // Optional: S3 location (model-dependent support)
 }
 
 // BedrockDocumentSource represents document content
@@ -237,17 +278,43 @@ type BedrockDocumentSource struct {
 	Source *BedrockDocumentSourceData `json:"source"` // Required: Document source data
 }
 
-// BedrockDocumentSourceData represents the source of document data
+// BedrockDocumentSourceData represents the source of document data.
+// This is a tagged union — exactly one of Bytes, Text or S3Location should be set.
+// See: https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_DocumentSource.html
 type BedrockDocumentSourceData struct {
-	Bytes *string `json:"bytes,omitempty"` // Base64-encoded document bytes
-	Text  *string `json:"text,omitempty"`  // Plain text content
+	Bytes      *string            `json:"bytes,omitempty"`      // Base64-encoded document bytes
+	Text       *string            `json:"text,omitempty"`       // Plain text content
+	S3Location *BedrockS3Location `json:"s3Location,omitempty"` // Optional: S3 location (model-dependent support)
+}
+
+// BedrockVideoBlock represents a video content block.
+// See: https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_VideoBlock.html
+type BedrockVideoBlock struct {
+	Format string             `json:"format"` // Required: mkv|mov|mp4|webm|flv|mpeg|mpg|wmv|three_gp
+	Source BedrockVideoSource `json:"source"` // Required: video source (bytes or s3Location, union)
+}
+
+// BedrockVideoSource is the source for a BedrockVideoBlock.
+// This is a tagged union — exactly one of Bytes or S3Location should be set.
+// See: https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_VideoSource.html
+type BedrockVideoSource struct {
+	Bytes      *string            `json:"bytes,omitempty"`      // Optional: base64-encoded video bytes (<25MB)
+	S3Location *BedrockS3Location `json:"s3Location,omitempty"` // Optional: S3 location
+}
+
+// BedrockS3Location represents a storage location in an Amazon S3 bucket.
+// See: https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_S3Location.html
+type BedrockS3Location struct {
+	URI         string  `json:"uri"`                   // Required: object URI starting with s3://
+	BucketOwner *string `json:"bucketOwner,omitempty"` // Optional: 12-digit AWS account ID if cross-account
 }
 
 // BedrockToolUse represents a tool use request
 type BedrockToolUse struct {
-	ToolUseID string          `json:"toolUseId"` // Required: Unique identifier for this tool use
-	Name      string          `json:"name"`      // Required: Name of the tool to use
-	Input     json.RawMessage `json:"input"`     // Required: Input parameters for the tool (json.RawMessage preserves key ordering for prompt caching)
+	ToolUseID string          `json:"toolUseId"`      // Required: Unique identifier for this tool use
+	Name      string          `json:"name"`           // Required: Name of the tool to use
+	Input     json.RawMessage `json:"input"`          // Required: Input parameters for the tool (json.RawMessage preserves key ordering for prompt caching)
+	Type      string          `json:"type,omitempty"` // Optional: "server_tool_use" for Nova system tools
 }
 
 // BedrockToolResult represents the result of a tool use
@@ -255,6 +322,28 @@ type BedrockToolResult struct {
 	ToolUseID string                `json:"toolUseId"`        // Required: ID of the tool use this result corresponds to
 	Content   []BedrockContentBlock `json:"content"`          // Required: Content of the tool result
 	Status    *string               `json:"status,omitempty"` // Optional: Status of tool execution ("success" or "error")
+	Type      *string               `json:"type,omitempty"`   // Optional: result type e.g. "nova_code_interpreter_result"
+}
+
+// BedrockSearchResultBlock represents a search result tool-result content block.
+// See: https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_SearchResultBlock.html
+type BedrockSearchResultBlock struct {
+	Source    string                       `json:"source"`              // Required: source URL or identifier
+	Title     string                       `json:"title"`               // Required: descriptive title
+	Content   []BedrockSearchResultContent `json:"content"`             // Required: search result content blocks
+	Citations *BedrockCitationsConfig      `json:"citations,omitempty"` // Optional: citations config
+}
+
+// BedrockSearchResultContent represents a single content block inside a SearchResult.
+// See: https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_SearchResultContentBlock.html
+type BedrockSearchResultContent struct {
+	Text string `json:"text"` // Required: actual text content
+}
+
+// BedrockCitationsConfig represents citations configuration for a search result.
+// See: https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_CitationsConfig.html
+type BedrockCitationsConfig struct {
+	Enabled bool `json:"enabled"` // Required: whether citations are enabled
 }
 
 // BedrockGuardContent represents guard content for guardrails
@@ -304,6 +393,22 @@ type BedrockToolConfig struct {
 type BedrockTool struct {
 	ToolSpec   *BedrockToolSpec   `json:"toolSpec,omitempty"`   // Tool specification
 	CachePoint *BedrockCachePoint `json:"cachePoint,omitempty"` // Cache point for the tool
+	SystemTool *BedrockSystemTool `json:"systemTool,omitempty"` // Nova system tool (nova_grounding, nova_code_interpreter)
+}
+
+type BedrockSystemToolType string
+
+const (
+	BedrockSystemToolNovaGrounding       BedrockSystemToolType = "nova_grounding"
+	BedrockSystemToolNovaCodeInterpreter BedrockSystemToolType = "nova_code_interpreter"
+)
+
+const BedrockNovaCodeInterpreterResultType = "nova_code_interpreter_result"
+const BedrockNovaGroundingResultType = "nova_grounding_result"
+
+// BedrockSystemTool represents a Nova-managed system tool
+type BedrockSystemTool struct {
+	Name BedrockSystemToolType `json:"name"` // "nova_grounding" | "nova_code_interpreter"
 }
 
 // BedrockToolSpec represents the specification of a tool
@@ -397,8 +502,21 @@ type BedrockTokenUsage struct {
 	OutputTokens int `json:"outputTokens"` // Number of output tokens
 	TotalTokens  int `json:"totalTokens"`  // Total tokens (input + output + cached tokens)
 	// Number of cached input tokens read from the cache; excluded from inputTokens.
-	CacheReadInputTokens  int `json:"cacheReadInputTokens"`
-	CacheWriteInputTokens int `json:"cacheWriteInputTokens"` // Number of cached tokens written
+	CacheReadInputTokens  int                         `json:"cacheReadInputTokens"`
+	CacheWriteInputTokens int                         `json:"cacheWriteInputTokens"`  // Number of cached tokens written
+	CacheDetails          *[]BedrockCacheWriteDetails `json:"cacheDetails,omitempty"` // Cache details
+}
+
+type BedrockCacheWriteTTL string
+
+const (
+	BedrockCacheWriteTTL5m BedrockCacheWriteTTL = "5m"
+	BedrockCacheWriteTTL1h BedrockCacheWriteTTL = "1h"
+)
+
+type BedrockCacheWriteDetails struct {
+	InputTokens int                  `json:"inputTokens"` // Number of input tokens written to the cache
+	TTL         BedrockCacheWriteTTL `json:"ttl"`         // Time to live for the cache
 }
 
 // BedrockConverseMetrics represents response metrics
@@ -411,20 +529,88 @@ type BedrockConverseTrace struct {
 	Guardrail *BedrockGuardrailTrace `json:"guardrail,omitempty"` // Guardrail trace details
 }
 
-// BedrockGuardrailTrace represents detailed guardrail trace information
+// BedrockGuardrailTrace represents guardrail trace information returned by Bedrock Converse / ConverseStream.
+// Both paths use the same shape: inputAssessment is map[guardrailId]Assessment,
+// outputAssessments is map[guardrailId][]Assessment.
 type BedrockGuardrailTrace struct {
-	Action            *string                      `json:"action,omitempty"`            // Action taken by guardrail
-	InputAssessments  []BedrockGuardrailAssessment `json:"inputAssessments,omitempty"`  // Input assessments
-	OutputAssessments []BedrockGuardrailAssessment `json:"outputAssessments,omitempty"` // Output assessments
-	Trace             *BedrockGuardrailTraceDetail `json:"trace,omitempty"`             // Detailed trace information
+	ActionReason      *string                                 `json:"actionReason,omitempty"`      // Human-readable reason the guardrail acted
+	InputAssessment   map[string]BedrockGuardrailAssessment   `json:"inputAssessment,omitempty"`   // Map of guardrail ID → single assessment
+	OutputAssessments map[string][]BedrockGuardrailAssessment `json:"outputAssessments,omitempty"` // Map of guardrail ID → array of assessments
+	ModelOutput       []interface{}                           `json:"modelOutput,omitempty"`       // Model output after guardrail evaluation
+	Action            *string                                 `json:"action,omitempty"`            // Action taken by guardrail (NONE | INTERVENED)
+	Trace             *BedrockGuardrailTraceDetail            `json:"trace,omitempty"`             // Detailed trace information
 }
 
 // BedrockGuardrailAssessment represents a guardrail assessment
 type BedrockGuardrailAssessment struct {
-	TopicPolicy         *BedrockGuardrailTopicPolicy         `json:"topicPolicy,omitempty"`         // Topic policy assessment
-	ContentPolicy       *BedrockGuardrailContentPolicy       `json:"contentPolicy,omitempty"`       // Content policy assessment
-	WordPolicy          *BedrockGuardrailWordPolicy          `json:"wordPolicy,omitempty"`          // Word policy assessment
-	SensitiveInfoPolicy *BedrockGuardrailSensitiveInfoPolicy `json:"sensitiveInfoPolicy,omitempty"` // Sensitive information policy assessment
+	AppliedGuardrailDetails   *BedrockGuardrailAppliedDetails            `json:"appliedGuardrailDetails,omitempty"`
+	AutomatedReasoningPolicy  *BedrockGuardrailAutomatedReasoningPolicy  `json:"automatedReasoningPolicy,omitempty"`
+	ContentPolicy             *BedrockGuardrailContentPolicy             `json:"contentPolicy,omitempty"`
+	ContextualGroundingPolicy *BedrockGuardrailContextualGroundingPolicy `json:"contextualGroundingPolicy,omitempty"`
+	InvocationMetrics         *BedrockGuardrailInvocationMetrics         `json:"invocationMetrics,omitempty"`
+	SensitiveInfoPolicy       *BedrockGuardrailSensitiveInfoPolicy       `json:"sensitiveInformationPolicy,omitempty"`
+	TopicPolicy               *BedrockGuardrailTopicPolicy               `json:"topicPolicy,omitempty"`
+	WordPolicy                *BedrockGuardrailWordPolicy                `json:"wordPolicy,omitempty"`
+}
+
+// BedrockGuardrailAppliedDetails holds metadata about the specific guardrail that was applied
+type BedrockGuardrailAppliedDetails struct {
+	GuardrailArn       *string  `json:"guardrailArn,omitempty"`
+	GuardrailID        *string  `json:"guardrailId,omitempty"`
+	GuardrailOrigin    []string `json:"guardrailOrigin,omitempty"`
+	GuardrailOwnership *string  `json:"guardrailOwnership,omitempty"`
+	GuardrailVersion   *string  `json:"guardrailVersion,omitempty"`
+}
+
+// BedrockGuardrailAutomatedReasoningPolicy represents an automated reasoning policy assessment
+type BedrockGuardrailAutomatedReasoningPolicy struct {
+	Findings []interface{} `json:"findings,omitempty"`
+}
+
+// BedrockGuardrailContextualGroundingPolicy represents a contextual grounding policy assessment
+type BedrockGuardrailContextualGroundingPolicy struct {
+	Filters []BedrockGuardrailContextualGroundingFilter `json:"filters,omitempty"`
+}
+
+// BedrockGuardrailContextualGroundingFilter represents a single contextual grounding filter result
+type BedrockGuardrailContextualGroundingFilter struct {
+	Type      *string  `json:"type,omitempty"`
+	Action    *string  `json:"action,omitempty"`
+	Score     *float64 `json:"score,omitempty"`
+	Threshold *float64 `json:"threshold,omitempty"`
+	Detected  *bool    `json:"detected,omitempty"`
+}
+
+// BedrockGuardrailInvocationMetrics holds latency and usage metrics for a guardrail invocation
+type BedrockGuardrailInvocationMetrics struct {
+	GuardrailCoverage          *BedrockGuardrailCoverage `json:"guardrailCoverage,omitempty"`
+	GuardrailProcessingLatency *int64                    `json:"guardrailProcessingLatency,omitempty"`
+	Usage                      *BedrockGuardrailUsage    `json:"usage,omitempty"`
+}
+
+// BedrockGuardrailCoverage holds coverage statistics for a guardrail invocation
+type BedrockGuardrailCoverage struct {
+	Images         *BedrockGuardrailCoverageCount `json:"images,omitempty"`
+	TextCharacters *BedrockGuardrailCoverageCount `json:"textCharacters,omitempty"`
+}
+
+// BedrockGuardrailCoverageCount holds guarded/total counts for a coverage dimension
+type BedrockGuardrailCoverageCount struct {
+	Guarded *int64 `json:"guarded,omitempty"`
+	Total   *int64 `json:"total,omitempty"`
+}
+
+// BedrockGuardrailUsage holds token/unit consumption for a guardrail invocation
+type BedrockGuardrailUsage struct {
+	AutomatedReasoningPolicies          *int64 `json:"automatedReasoningPolicies,omitempty"`
+	AutomatedReasoningPolicyUnits       *int64 `json:"automatedReasoningPolicyUnits,omitempty"`
+	ContentPolicyImageUnits             *int64 `json:"contentPolicyImageUnits,omitempty"`
+	ContentPolicyUnits                  *int64 `json:"contentPolicyUnits,omitempty"`
+	ContextualGroundingPolicyUnits      *int64 `json:"contextualGroundingPolicyUnits,omitempty"`
+	SensitiveInformationPolicyFreeUnits *int64 `json:"sensitiveInformationPolicyFreeUnits,omitempty"`
+	SensitiveInformationPolicyUnits     *int64 `json:"sensitiveInformationPolicyUnits,omitempty"`
+	TopicPolicyUnits                    *int64 `json:"topicPolicyUnits,omitempty"`
+	WordPolicyUnits                     *int64 `json:"wordPolicyUnits,omitempty"`
 }
 
 // BedrockGuardrailTopicPolicy represents topic policy assessment
@@ -525,19 +711,48 @@ type BedrockInvokeMessagesResponse struct {
 }
 
 // BedrockInvokeMessagesContentBlock represents a content block in an Anthropic Messages response.
+//
+// One struct serves every block type, so each field carries omitempty to keep a
+// text block from advertising empty tool fields and vice versa. See MarshalJSON
+// for the one case where that default is wrong.
 type BedrockInvokeMessagesContentBlock struct {
-	Type     string      `json:"type"`
-	Text     string      `json:"text,omitempty"`
-	ID       string      `json:"id,omitempty"`
-	Name     string      `json:"name,omitempty"`
-	Input    interface{} `json:"input,omitempty"`
-	Thinking string      `json:"thinking,omitempty"`
+	Type      string      `json:"type"`
+	Text      string      `json:"text,omitempty"`
+	ID        string      `json:"id,omitempty"`
+	Name      string      `json:"name,omitempty"`
+	Input     interface{} `json:"input,omitempty"`
+	Thinking  string      `json:"thinking,omitempty"`
+	Signature string      `json:"signature,omitempty"`
+}
+
+// MarshalJSON forces the thinking key to be present on thinking blocks.
+//
+// A thinking block whose text is empty is a real state: a client replaying a
+// streamed assistant turn has the reasoning signature but not the prose it
+// signs. omitempty then deletes the key entirely, producing
+// {"type":"thinking","signature":"..."} -- which Bifrost's own re-ingest treats
+// as malformed and drops on the floor (invoke.go's decoder returns nil when
+// thinking is absent), silently losing the replay token the next turn needs.
+//
+// omitempty stays on the field so text and tool_use blocks are unaffected; only
+// thinking blocks are special-cased here.
+func (b BedrockInvokeMessagesContentBlock) MarshalJSON() ([]byte, error) {
+	type alias BedrockInvokeMessagesContentBlock
+	if b.Type != "thinking" || b.Thinking != "" {
+		return sonic.Marshal(alias(b))
+	}
+	return sonic.Marshal(struct {
+		alias
+		Thinking string `json:"thinking"`
+	}{alias: alias(b), Thinking: b.Thinking})
 }
 
 // BedrockInvokeMessagesUsage represents token usage in an Anthropic Messages response.
 type BedrockInvokeMessagesUsage struct {
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
+	InputTokens              int `json:"input_tokens"`
+	OutputTokens             int `json:"output_tokens"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens,omitempty"`
+	CacheReadInputTokens     int `json:"cache_read_input_tokens,omitempty"`
 }
 
 // BedrockInvokeAI21Response represents AI21 Jamba's InvokeModel response format.
@@ -594,6 +809,11 @@ type BedrockStreamEvent struct {
 	// Start field for tool use events
 	Start *BedrockContentBlockStart `json:"start,omitempty"` // For contentBlockStart events
 
+	// Marker for contentBlockStop events. The wire payload of contentBlockStop carries
+	// only contentBlockIndex, so the flat union needs an explicit flag to represent it.
+	// Never serialized directly: ToEncodedEvents builds the payload from ContentBlockIndex.
+	ContentBlockStop bool `json:"-"`
+
 	// Metadata and usage (can appear at top level)
 	Usage   *BedrockTokenUsage      `json:"usage,omitempty"`   // Usage information
 	Metrics *BedrockConverseMetrics `json:"metrics,omitempty"` // Performance metrics
@@ -630,6 +850,28 @@ type BedrockContentBlockDelta struct {
 	Text             *string                      `json:"text,omitempty"`             // Text content delta
 	ReasoningContent *BedrockReasoningContentText `json:"reasoningContent,omitempty"` // Reasoning content delta
 	ToolUse          *BedrockToolUseDelta         `json:"toolUse,omitempty"`          // Tool use delta
+	Citation         *BedrockCitation             `json:"citation,omitempty"`         // nova_grounding citation delta
+}
+
+// BedrockWebCitationLocation represents the web location of a citation
+type BedrockWebCitationLocation struct {
+	URL    string `json:"url"`
+	Domain string `json:"domain"`
+}
+
+// BedrockCitationLocation represents the location of a citation (union type)
+type BedrockCitationLocation struct {
+	Web *BedrockWebCitationLocation `json:"web,omitempty"`
+}
+
+// BedrockCitation represents a single citation returned by nova_grounding
+type BedrockCitation struct {
+	Location BedrockCitationLocation `json:"location"`
+}
+
+// BedrockCitationsContent represents the citations block embedded in a text content block
+type BedrockCitationsContent struct {
+	Citations []BedrockCitation `json:"citations"`
 }
 
 // BedrockToolUseDelta represents incremental tool use content
@@ -654,10 +896,11 @@ type BedrockMetadataEvent struct {
 
 // BedrockTitanEmbeddingRequest represents a Bedrock Titan embedding request
 type BedrockTitanEmbeddingRequest struct {
-	InputText   string                 `json:"inputText"`            // Required: Text to embed
-	Dimensions  *int                   `json:"dimensions,omitempty"` // Optional: 256, 512, or 1024 (titan-embed-text-v2 only)
-	Normalize   *bool                  `json:"normalize,omitempty"`  // Optional: normalize the embedding
-	ExtraParams map[string]interface{} `json:"-"`
+	InputText      string                 `json:"inputText"`                // Required: Text to embed
+	Dimensions     *int                   `json:"dimensions,omitempty"`     // Optional: 256, 512, or 1024 (titan-embed-text-v2 only)
+	Normalize      *bool                  `json:"normalize,omitempty"`      // Optional: normalize the embedding
+	EmbeddingTypes []string               `json:"embeddingTypes,omitempty"` // Optional: "float" and/or "binary" (titan-embed-text-v2 only)
+	ExtraParams    map[string]interface{} `json:"-"`
 }
 
 // GetExtraParams implements the RequestBodyWithExtraParams interface
@@ -667,8 +910,16 @@ func (req *BedrockTitanEmbeddingRequest) GetExtraParams() map[string]interface{}
 
 // BedrockTitanEmbeddingResponse represents a Bedrock Titan embedding response
 type BedrockTitanEmbeddingResponse struct {
-	Embedding           []float64 `json:"embedding"`           // The embedding vector
-	InputTextTokenCount int       `json:"inputTextTokenCount"` // Number of tokens in input
+	Embedding           []float64                     `json:"embedding"`                  // The default float embedding vector
+	EmbeddingsByType    *BedrockTitanEmbeddingsByType `json:"embeddingsByType,omitempty"` // Requested float and/or binary vectors
+	InputTextTokenCount int                           `json:"inputTextTokenCount"`        // Number of tokens in input
+}
+
+// BedrockTitanEmbeddingsByType is returned when Titan V2 embeddingTypes is set,
+// and is also how the native invoke response re-emits those representations.
+type BedrockTitanEmbeddingsByType struct {
+	Float  []float64 `json:"float,omitempty"`
+	Binary []int8    `json:"binary,omitempty"`
 }
 
 // BedrockCohereEmbeddingContentBlock represents a single content block in a mixed input
@@ -690,6 +941,11 @@ type BedrockCohereEmbeddingInput struct {
 
 // BedrockCohereEmbeddingRequest represents a Bedrock Cohere embedding request.
 // Unlike the direct Cohere API, Bedrock does not accept a "model" field in the body.
+
+// BedrockCohereInputTypeSearchDocument is the input_type applied when a caller omits
+// one. AWS requires the field and defines no default.
+const BedrockCohereInputTypeSearchDocument = "search_document"
+
 type BedrockCohereEmbeddingRequest struct {
 	InputType       string                        `json:"input_type"`                 // Required
 	Texts           []string                      `json:"texts,omitempty"`            // text-only inputs
@@ -716,6 +972,17 @@ type BedrockCohereEmbeddingResponse struct {
 	Embeddings   json.RawMessage `json:"embeddings"`
 	ResponseType string          `json:"response_type"`
 	Texts        []string        `json:"texts,omitempty"`
+}
+
+// BedrockCohereEmbeddingsByType is the "embeddings_by_type" object, used both when
+// parsing the provider response and when re-emitting it on the native invoke route.
+type BedrockCohereEmbeddingsByType struct {
+	Float   [][]float32 `json:"float,omitempty"`
+	Base64  []string    `json:"base64,omitempty"`
+	Int8    [][]int8    `json:"int8,omitempty"`
+	Uint8   [][]int32   `json:"uint8,omitempty"` // int32 avoids []byte→base64 JSON issue
+	Binary  [][]int8    `json:"binary,omitempty"`
+	Ubinary [][]int32   `json:"ubinary,omitempty"` // int32 avoids []byte→base64 JSON issue
 }
 
 const TaskTypeTextImage = "TEXT_IMAGE"
@@ -1097,14 +1364,15 @@ type BedrockInvokeRequest struct {
 
 	// ==================== EMBEDDINGS ====================
 
-	InputText       string                        `json:"inputText,omitempty"`        // Titan embed
-	Texts           []string                      `json:"texts,omitempty"`            // Cohere embed
-	InputType       *string                       `json:"input_type,omitempty"`       // Cohere embed
-	Normalize       *bool                         `json:"normalize,omitempty"`        // Titan embed v2
-	Dimensions      *int                          `json:"dimensions,omitempty"`       // Titan embed v2
-	EmbeddingTypes  []string                      `json:"embedding_types,omitempty"`  // Cohere embed: ["float","int8","uint8","binary","ubinary"]
-	OutputDimension *int                          `json:"output_dimension,omitempty"` // Cohere embed: 256, 512, 1024, 1536
-	Inputs          []BedrockCohereEmbeddingInput `json:"inputs,omitempty"`           // Cohere embed: mixed text+image inputs
+	InputText           string                        `json:"inputText,omitempty"`        // Titan embed
+	Texts               []string                      `json:"texts,omitempty"`            // Cohere embed
+	InputType           *string                       `json:"input_type,omitempty"`       // Cohere embed
+	Normalize           *bool                         `json:"normalize,omitempty"`        // Titan embed v2
+	Dimensions          *int                          `json:"dimensions,omitempty"`       // Titan embed v2
+	EmbeddingTypes      []string                      `json:"embedding_types,omitempty"`  // Cohere embed: ["float","int8","uint8","binary","ubinary"]
+	TitanEmbeddingTypes []string                      `json:"embeddingTypes,omitempty"`   // Titan V2 embed: ["float","binary"]
+	OutputDimension     *int                          `json:"output_dimension,omitempty"` // Cohere embed: 256, 512, 1024, 1536
+	Inputs              []BedrockCohereEmbeddingInput `json:"inputs,omitempty"`           // Cohere embed: mixed text+image inputs
 
 	// ==================== INTERNAL ====================
 	Stream      bool                   `json:"-"`
@@ -1118,13 +1386,25 @@ type BedrockCohereRMessage struct {
 }
 
 // BedrockInvokeEmbeddingResp is the Titan single-embedding invoke response format.
+// Embedding is omitted when only non-float representations were requested, matching
+// AWS, which drops the field for a binary-only embeddingTypes.
 type BedrockInvokeEmbeddingResp struct {
-	Embedding           []float32 `json:"embedding"`
-	InputTextTokenCount int       `json:"inputTextTokenCount"`
+	// float64 matches both the precision Titan actually returns and the type used
+	// under embeddingsByType, so the two copies of the float vector agree.
+	Embedding           []float64                     `json:"embedding,omitempty"`
+	EmbeddingsByType    *BedrockTitanEmbeddingsByType `json:"embeddingsByType,omitempty"`
+	InputTextTokenCount int                           `json:"inputTextTokenCount"`
 }
 
 // BedrockInvokeCohereEmbeddingResp is the Cohere multi-embedding invoke response format.
 type BedrockInvokeCohereEmbeddingResp struct {
 	Embeddings   [][]float32 `json:"embeddings"`
 	ResponseType string      `json:"response_type"`
+}
+
+// BedrockInvokeCohereTypedEmbeddingResp is the Cohere invoke response format once
+// embedding_types is set and Bedrock switches to the typed envelope.
+type BedrockInvokeCohereTypedEmbeddingResp struct {
+	Embeddings   BedrockCohereEmbeddingsByType `json:"embeddings"`
+	ResponseType string                        `json:"response_type"`
 }

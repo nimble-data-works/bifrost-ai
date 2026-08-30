@@ -4,6 +4,8 @@
 @source "../app/**/*.tsx";
 @source "../node_modules/streamdown/dist/*.js";
 @source "../../../bifrost-enterprise/ui/**/*.tsx";
+/* app/enterprise is a symlink the scanner won't follow — point at the real path */
+@source "../../../bifrost-enterprise/enterprise-ui/**/*.tsx";
 
 @custom-variant dark (&:is(.dark *));
 
@@ -94,7 +96,25 @@
 	--radius-md: calc(var(--radius) - 2px);
 	--radius-lg: var(--radius);
 	--radius-xl: calc(var(--radius) + 4px);
-	--height-base: calc(100vh - 130px);
+	/* Height of the app topbar, and the viewport height left underneath it for
+	   page content. Anything rendered inside the content card must size against
+	   --app-content-viewport rather than 100dvh, or it overflows the card by
+	   exactly the topbar's height and gives the whole shell a second scrollbar.
+	   Full-viewport surfaces that sit outside the card — dialogs, portalled
+	   popovers, the sidebar, the auth-only MinimalShell — keep using 100dvh. */
+	--app-topbar-height: 3.25rem;
+	/* Pages size themselves as
+	   `calc(var(--app-content-viewport) - var(--app-bottom-padding))` — a
+	   leftover from when the card carried my-2. It now has only mb-2, so add
+	   that 0.5rem back here to keep their subtraction landing exactly on the
+	   card's inner height. */
+	--app-content-viewport: calc(100dvh - var(--app-topbar-height) + 0.5rem);
+	/* Gap left below a full-height page so it doesn't sit flush against the
+	   bottom of the content card. Change it here, not per page — every
+	   full-height page subtracts this from --app-content-viewport. */
+	--app-bottom-padding: 20px;
+
+	--height-base: calc(var(--app-content-viewport) - 130px);
 
 	/* Font size overrides - format: [size, { line-height: value }] */
 	--text-xs: 0.75rem;
@@ -205,6 +225,18 @@
 	}
 }
 
+@keyframes update-progress {
+	0% {
+		transform: translateX(-110%);
+	}
+	50% {
+		transform: translateX(110%);
+	}
+	100% {
+		transform: translateX(310%);
+	}
+}
+
 @utility custom-scrollbar {
 	overflow: auto !important;
 	scrollbar-width: thin; /* Firefox */
@@ -257,6 +289,15 @@
 	}
 }
 
+.no-scrollbar {
+	-ms-overflow-style: none; /* IE and Edge */
+	scrollbar-width: none; /* Firefox */
+}
+
+.no-scrollbar::-webkit-scrollbar {
+	display: none; /* Chrome, Safari */
+}
+
 body {
 	overscroll-behavior: none;
 }
@@ -284,6 +325,36 @@ div.content-container main.content-container-inner:has(.no-padding-parent) {
 
 div.content-container:has(.no-border-parent) {
 	@apply border-0!;
+}
+
+/* // trial-notification-banner style*/
+
+#trial-notification-banner {
+	width: calc(100% + 32px);
+	margin-left: -16px;
+}
+
+@media (min-width: 768px) {
+	#trial-notification-banner {
+		width: 100%;
+		margin-left: 0;
+	}
+
+	@media (min-width: 48rem) {
+		#trial-notification-banner {
+			width: calc(100% + 80px);
+			margin-left: -40px;
+		}
+	}
+}
+
+div.content-container:has(.no-padding-parent) #trial-notification-banner {
+	width: 100%;
+	margin-left: 0;
+}
+
+div.content-container:has(.no-border-parent) #trial-notification-banner {
+	border: 1px solid transparent;
 }
 
 /* ReactFlow Controls — follow Bifrost colour schema */
@@ -329,6 +400,20 @@ div.content-container:has(.no-border-parent) {
 	fill: var(--foreground) !important;
 }
 
+@keyframes sidebar-new-badge-shine {
+	0% {
+		opacity: 0;
+		transform: translateX(-60%);
+	}
+	22% {
+		opacity: 0.75;
+	}
+	100% {
+		opacity: 0;
+		transform: translateX(200%);
+	}
+}
+
 /* Dynamic chain: dash period 3+5 = 8 — offset must move exactly one period per loop */
 @keyframes rf-routing-tree-dynamic-chain-dash {
 	from {
@@ -349,7 +434,8 @@ div.content-container:has(.no-border-parent) {
 }
 
 @media (prefers-reduced-motion: reduce) {
-	.rf-chain-legend-dynamic-dash {
+	.rf-chain-legend-dynamic-dash,
+	[data-new-badge="true"] {
 		animation: none;
 	}
 
@@ -363,4 +449,23 @@ div.content-container:has(.no-border-parent) {
 [data-streamdown="code-block"],
 [data-streamdown="code-block-body"] {
 	@apply rounded-sm!;
+}
+
+/* Ensure toasts remain clickable above modal overlays (radix react-remove-scroll) */
+[data-sonner-toaster] {
+	pointer-events: auto !important;
+}
+
+/* Move Sonner toast close button to top-right */
+[data-sonner-toaster][dir="ltr"],
+[data-sonner-toaster] {
+	--toast-close-button-start: unset !important;
+	--toast-close-button-end: 0 !important;
+	--toast-close-button-transform: translate(35%, -35%) !important;
+}
+
+[data-sonner-toast][data-styled="true"] [data-close-button] {
+	left: auto !important;
+	right: 0 !important;
+	transform: translate(35%, -35%) !important;
 }

@@ -10,9 +10,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -31,7 +33,40 @@ const (
 	// FastHTTPUserValueLargeResponseMode marks requests that streamed a large response body.
 	// It is used by transport middleware to avoid re-buffering response bodies for post-hooks.
 	FastHTTPUserValueLargeResponseMode = "__bifrost_large_response_mode"
+	// FastHTTPUserValueModelCatalogResolution stores model catalog resolution metadata
+	// set by prepare*Request functions (and inline realtime catalog lookups) when a
+	// provider was auto-resolved. Picked up centrally in ConvertToBifrostContext to
+	// add the routing engine log via EmitModelCatalogRoutingLog.
+	FastHTTPUserValueModelCatalogResolution = "__bifrost_model_catalog_resolution"
 )
+
+// ModelCatalogResolution carries the result of an automatic provider lookup so
+// that ConvertToBifrostContext can emit the routing engine log in one place.
+type ModelCatalogResolution struct {
+	Model            string
+	ResolvedProvider schemas.ModelProvider
+	AllProviders     []schemas.ModelProvider
+}
+
+// EmitModelCatalogRoutingLog appends a RoutingEngineModelCatalog log entry and
+// engines-used marker to bifrostCtx for an inline catalog resolution. Used by
+// ConvertToBifrostContext (normal HTTP path) and by realtime handlers that
+// bypass it (WebRTC, realtime client_secrets) so all paths emit observability
+// in the same shape regardless of which routing layer did the lookup.
+func EmitModelCatalogRoutingLog(bifrostCtx *schemas.BifrostContext, res *ModelCatalogResolution) {
+	if bifrostCtx == nil || res == nil {
+		return
+	}
+	providerStrs := make([]string, len(res.AllProviders))
+	for i, p := range res.AllProviders {
+		providerStrs[i] = string(p)
+	}
+	bifrostCtx.AppendRoutingEngineLog(schemas.RoutingEngineModelCatalog, schemas.LogLevelInfo, fmt.Sprintf(
+		"No provider specified for model %s, found %d options in model catalog: [%s], selected: %s",
+		res.Model, len(res.AllProviders), strings.Join(providerStrs, ", "), res.ResolvedProvider,
+	))
+	schemas.AppendToContextList(bifrostCtx, schemas.BifrostContextKeyRoutingEnginesUsed, schemas.RoutingEngineModelCatalog)
+}
 
 // ParseSessionIDFromBaggage extracts the session-id baggage member value.
 // It supports simple W3C baggage parsing sufficient for log grouping.
@@ -53,25 +88,107 @@ func ParseSessionIDFromBaggage(header string) string {
 		if key != "session-id" || value == "" {
 			continue
 		}
-		if len(value) > 255 {
+		sessionID, ok := schemas.NormalizeSessionID(value)
+		if !ok {
 			if logger != nil {
-				logger.Warn("session-id exceeds 255 chars, ignoring: length=%d, prefix=%s", len(value), value[:255])
+				// Length only, never the value: baggage is caller-controlled.
+				logger.Warn("baggage session-id exceeds %d runes, ignoring: length=%d", schemas.MaxSessionIDLength, utf8.RuneCountInString(value))
 			}
 			continue
 		}
-		return value
+		return sessionID
 	}
 	return ""
+}
+
+// ResolveHarnessSessionID returns the first non-empty header from
+// schemas.HarnessSessionHeaders, in that list's priority order. Coding harnesses
+// (Claude Code, Codex CLI, OpenCode) already send a session identifier on every
+// request under their own header name; honoring it means their traffic gets key
+// stickiness and OTEL session grouping without the caller setting x-bf-session-id.
+//
+// headers must be keyed by lowercased header name. Values are trimmed and
+// rejected past schemas.MaxSessionIDLength so no ingestion path can plant an
+// oversized KV lookup key or trace attribute. Callers are responsible for
+// preferring an explicit x-bf-session-id over this result.
+func ResolveHarnessSessionID(headers map[string]string) string {
+	if len(headers) == 0 {
+		return ""
+	}
+	for _, name := range schemas.HarnessSessionHeaders {
+		raw := headers[name]
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		sessionID, ok := schemas.NormalizeSessionID(raw)
+		if !ok {
+			if logger != nil {
+				// Don't echo the value: harness session headers are caller-controlled.
+				logger.Warn("%s exceeds %d runes, ignoring: length=%d", name, schemas.MaxSessionIDLength, utf8.RuneCountInString(strings.TrimSpace(raw)))
+			}
+			continue
+		}
+		return sessionID
+	}
+	return ""
+}
+
+// ResolveSessionIDFromHeaders returns the session ID for a request from a
+// lowercased header map. An explicit x-bf-session-id decides the outcome
+// whenever the caller sends one: if it is valid it wins, and if it is oversized
+// the request gets no session at all rather than silently adopting a harness
+// header, because substituting a different session identity for the one the
+// caller asked for is worse than having none. Only when no explicit header is
+// present do the harness headers apply.
+func ResolveSessionIDFromHeaders(headers map[string]string) string {
+	if raw := headers["x-bf-session-id"]; strings.TrimSpace(raw) != "" {
+		sessionID, ok := schemas.NormalizeSessionID(raw)
+		if !ok {
+			if logger != nil {
+				// Length only, never the value: x-bf-session-id is caller-controlled.
+				logger.Warn("x-bf-session-id exceeds %d runes, ignoring: length=%d", schemas.MaxSessionIDLength, utf8.RuneCountInString(strings.TrimSpace(raw)))
+			}
+			return ""
+		}
+		return sessionID
+	}
+	return ResolveHarnessSessionID(headers)
+}
+
+// ResolveSessionIDFromRequest is ResolveSessionIDFromHeaders for callers that
+// hold a fasthttp header rather than the lowercased header map
+// ConvertToBifrostContext builds, notably the tracing middleware, which runs
+// before context conversion.
+//
+// Keys are lowercased during iteration rather than read with Peek so the result
+// never depends on fasthttp header-name normalization, which does not fold the
+// underscore forms Codex CLI still sends.
+func ResolveSessionIDFromRequest(h *fasthttp.RequestHeader) string {
+	if h == nil {
+		return ""
+	}
+	headers := make(map[string]string, h.Len())
+	h.All()(func(key, value []byte) bool {
+		headers[strings.ToLower(string(key))] = string(value)
+		return true
+	})
+	return ResolveSessionIDFromHeaders(headers)
 }
 
 // ConvertToBifrostContext converts a FastHTTP RequestCtx to a Bifrost context,
 // preserving important header values for monitoring and tracing purposes.
 //
 // The function processes several types of special headers:
-// 1. Prometheus Headers (x-bf-prom-*):
-//   - All headers prefixed with 'x-bf-prom-' are copied to the context
-//   - The prefix is stripped and the remainder becomes the context key
-//   - Example: 'x-bf-prom-latency' becomes 'latency' in the context
+// 1. Dimension Headers (x-bf-dim-*):
+//   - All headers prefixed with 'x-bf-dim-' are collected into a map[string]string stored under
+//     schemas.BifrostContextKeyDimensions and are forwarded to all observability integrations
+//     (internal logs, OTEL spans, Prometheus custom labels, Datadog, etc.).
+//   - The prefix is stripped and the remainder becomes the dimension key.
+//   - Example: 'x-bf-dim-environment' with value 'production' stores {"environment": "production"}.
+//
+// 1a. Prometheus Headers (x-bf-prom-*) [REMOVED — use x-bf-dim-* instead]:
+//   - No longer consumed by anything. Still swallowed here so they neither leak
+//     into unified dimensions nor get forwarded to the provider.
 //
 // 2. Maxim Tracing Headers (x-bf-maxim-*):
 //   - Specifically handles 'x-bf-maxim-traceID' and 'x-bf-maxim-generationID'
@@ -105,7 +222,9 @@ func ParseSessionIDFromBaggage(header string) string {
 //   - This allows callers to send arbitrary context metadata without needing to extend the public schema
 //
 // 8. Session Stickiness Headers:
-//   - x-bf-session-id: Session identifier for key binding (reuse same key across requests)
+//   - x-bf-session-id: Session identifier for key binding (reuse same key across requests).
+//     When absent, falls back to the coding-harness session headers listed in
+//     schemas.HarnessSessionHeaders (Claude Code, Codex CLI, OpenCode).
 //   - x-bf-session-ttl: Per-request TTL override (duration string e.g. "30m" or seconds integer)
 //
 // 9. Raw Capture Headers (per-request override of provider config; accepts "true" or "false"):
@@ -115,22 +234,44 @@ func ParseSessionIDFromBaggage(header string) string {
 
 // Parameters:
 //   - ctx: The FastHTTP request context containing the original headers
-//   - allowDirectKeys: Whether to allow direct API key usage from headers
+//   - store: HandlerStore providing per-request policy flags and header matchers
 //
 // Returns:
-//   - *context.Context: A new cancellable context.Context containing the propagated values
+//   - *schemas.BifrostContext: A new cancellable context containing the propagated values
 //   - context.CancelFunc: Function to cancel the context (should be called when request completes)
 //
 // Example Usage:
 //
 //	fastCtx := &fasthttp.RequestCtx{...}
-//	bifrostCtx, cancel := ConvertToBifrostContext(fastCtx, true, nil)
+//	bifrostCtx, cancel := ConvertToBifrostContext(fastCtx, handlerStore)
 //	defer cancel() // Ensure cleanup
 //	// bifrostCtx now contains propagated header values including Prometheus metrics,
 //	// Maxim tracing data, MCP filters, governance keys, API keys, cache settings,
 //	// session stickiness, and extra headers
 
-func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, allowDirectKeys bool, matcher *HeaderMatcher, mcpHeaderCombinedAllowlist schemas.WhiteList) (*schemas.BifrostContext, context.CancelFunc) {
+func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, store HandlerStore) (*schemas.BifrostContext, context.CancelFunc) {
+	// "transport-context" overhead phase: building the request-scoped BifrostContext —
+	// child-context alloc, request-id resolution, and the full request-header iteration
+	// that populates dimensions/tags/mcp-header maps. It runs inside the root http.request
+	// span but on no phase span, so it would otherwise fold into the residual "core"
+	// bucket. The tracer + root span live on the fasthttp ctx (set by TracingMiddleware),
+	// so this parents to the root span. Nil-safe when no trace is active.
+	if t, ok := ctx.UserValue(schemas.BifrostContextKeyTracer).(schemas.Tracer); ok && t != nil {
+		if _, h := t.StartSpanID(ctx, "transport-context", schemas.SpanKindInternal); h != nil {
+			defer t.EndSpan(h, schemas.SpanStatusOk, "")
+		}
+	}
+
+	var matcher *HeaderMatcher
+	mcpHeaderCombinedAllowlist := schemas.WhiteList{}
+	allowPerRequestStorageOverride := false
+	allowPerRequestRawOverride := false
+	if store != nil {
+		matcher = store.GetHeaderMatcher()
+		mcpHeaderCombinedAllowlist = store.GetMCPHeaderCombinedAllowlist()
+		allowPerRequestStorageOverride = store.ShouldAllowPerRequestStorageOverride()
+		allowPerRequestRawOverride = store.ShouldAllowPerRequestRawOverride()
+	}
 	// Reuse a shared request-scoped context when available.
 	var bifrostCtx *schemas.BifrostContext
 	var cancel context.CancelFunc
@@ -175,8 +316,18 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, allowDirectKeys bool, mat
 	ctx.VisitUserValuesAll(func(key, value any) {
 		bifrostCtx.SetValue(key, value)
 	})
+
+	// When a prepare*Request function resolved a provider via the model catalog,
+	// it stores the resolution info on the fasthttp context. Emit the routing
+	// engine log and mark the engine as used centrally here.
+	if res, ok := ctx.UserValue(FastHTTPUserValueModelCatalogResolution).(*ModelCatalogResolution); ok && res != nil {
+		EmitModelCatalogRoutingLog(bifrostCtx, res)
+	}
+
 	// Initialize tags map for collecting maxim tags
 	maximTags := make(map[string]string)
+	// Initialize dimensions map for x-bf-dim-* headers
+	dimensions := make(map[string]string)
 	// Initialize extra headers map for headers prefixed with x-bf-eh-
 	extraHeaders := make(map[string][]string)
 	// Initialize extra headers map for headers in the mcp header combined allowlist
@@ -197,6 +348,7 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, allowDirectKeys bool, mat
 		"x-bf-api-key":    true,
 		"x-bf-api-key-id": true,
 		"x-bf-vk":         true,
+		"x-bf-direct-key": true,
 	}
 
 	// Debug: Log header matcher state
@@ -217,8 +369,15 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, allowDirectKeys bool, mat
 			}
 			return true
 		}
-		if labelName, ok := strings.CutPrefix(keyStr, "x-bf-prom-"); ok {
-			bifrostCtx.SetValue(schemas.BifrostContextKey(labelName), string(value))
+		if labelName, ok := strings.CutPrefix(keyStr, "x-bf-dim-"); ok && labelName != "" {
+			if labelName != "path" && labelName != "method" {
+				dimensions[labelName] = string(value)
+			}
+			return true
+		}
+		if labelName, ok := strings.CutPrefix(keyStr, "x-bf-prom-"); ok && labelName != "" {
+			// x-bf-prom-* is a removed legacy prefix. Swallow it so it neither flows
+			// into unified dimensions (logs/OTEL/Maxim/etc) nor is forwarded upstream.
 			return true
 		}
 		// Checking for maxim headers
@@ -266,7 +425,28 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, allowDirectKeys bool, mat
 				return true
 			}
 		}
-		// Handle virtual key header (x-bf-vk, authorization, x-api-key, x-goog-api-key headers)
+		// Handle MCP session ID header (x-bf-mcp-session-id): a client-issued
+		// opaque identifier used for session-mode per-user OAuth flows. Any
+		// non-empty string the caller can re-present on subsequent /mcp calls.
+		// schemas.NormalizeSessionID applies the same cap as every other session
+		// ingestion path, so none of them can accept a lookup key the others reject.
+		if keyStr == "x-bf-mcp-session-id" {
+			if raw := strings.TrimSpace(string(value)); raw != "" {
+				v, ok := schemas.NormalizeSessionID(raw)
+				if !ok {
+					// Don't echo any of the value: x-bf-mcp-session-id is a
+					// re-presentable lookup key for session-mode OAuth; the
+					// length alone is enough for debugging.
+					if logger != nil {
+						logger.Warn("x-bf-mcp-session-id exceeds %d runes, ignoring: length=%d", schemas.MaxSessionIDLength, utf8.RuneCountInString(raw))
+					}
+					return true
+				}
+				bifrostCtx.SetValue(schemas.BifrostContextKeyMCPSessionID, v)
+			}
+			return true
+		}
+		// Handle virtual key header (x-bf-vk, authorization, x-api-key, x-goog-api-key, api-key headers)
 		if keyStr == string(schemas.BifrostContextKeyVirtualKey) {
 			bifrostCtx.SetValue(schemas.BifrostContextKeyVirtualKey, string(value))
 			return true
@@ -287,6 +467,10 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, allowDirectKeys bool, mat
 			return true
 		}
 		if keyStr == "x-goog-api-key" && strings.HasPrefix(strings.ToLower(string(value)), governance.VirtualKeyPrefix) {
+			bifrostCtx.SetValue(schemas.BifrostContextKeyVirtualKey, string(value))
+			return true
+		}
+		if keyStr == "api-key" && strings.HasPrefix(strings.ToLower(string(value)), governance.VirtualKeyPrefix) {
 			bifrostCtx.SetValue(schemas.BifrostContextKeyVirtualKey, string(value))
 			return true
 		}
@@ -355,11 +539,11 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, allowDirectKeys bool, mat
 			}
 			return true
 		}
-		// Session stickiness: session ID for key binding
+		// Session stickiness: session ID for key binding. Consumed here so the
+		// header is not forwarded to the provider by the direct-forwarding path
+		// below; the value itself is resolved once after this loop, by the same
+		// function the tracing middleware calls, so the two cannot disagree.
 		if keyStr == "x-bf-session-id" {
-			if valueStr := strings.TrimSpace(string(value)); valueStr != "" {
-				bifrostCtx.SetValue(schemas.BifrostContextKeySessionID, valueStr)
-			}
 			return true
 		}
 		// Session stickiness: per-request TTL override (duration string or seconds integer)
@@ -390,18 +574,30 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, allowDirectKeys bool, mat
 				return true
 			}
 			// Apply configurable header filter
-			if !matcher.ShouldAllow(labelName) {
+			if matcher != nil && !matcher.ShouldAllow(labelName) {
 				return true
 			}
 			// Append header value (allow multiple values for the same header)
 			extraHeaders[labelName] = append(extraHeaders[labelName], string(value))
 			return true
 		}
+		// Async webhook header: names the webhook endpoint to notify when the
+		// async job finishes. Carried as-is; the submit path validates it.
+		// Handled before direct forwarding: an allowlist that matches this
+		// reserved header would otherwise forward-and-return below, dropping the
+		// endpoint name so the job runs with no notification.
+		if keyStr == "x-bf-async-webhook" {
+			valueStr := strings.TrimSpace(string(value))
+			if valueStr != "" {
+				bifrostCtx.SetValue(schemas.BifrostContextKeyAsyncWebhookEndpoint, valueStr)
+			}
+			return true
+		}
 		// Direct header forwarding: when allowlist is configured, any header explicitly
 		// in the allowlist can be forwarded directly without the x-bf-eh- prefix.
 		// This enables forwarding arbitrary headers like "anthropic-beta" directly.
 		// Only applies when allowlist is non-empty (backward compatible).
-		if matcher.HasAllowlist() {
+		if matcher != nil && matcher.HasAllowlist() {
 			if matcher.MatchesAllow(keyStr) {
 				// Skip reserved x-bf-* headers (handled separately)
 				if strings.HasPrefix(keyStr, "x-bf-") {
@@ -448,6 +644,12 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, allowDirectKeys bool, mat
 			}
 			return true
 		}
+		if keyStr == "x-bf-disable-content-logging" {
+			if b, err := strconv.ParseBool(string(value)); err == nil {
+				bifrostCtx.SetValue(schemas.BifrostContextKeyDisableContentLogging, b)
+			}
+			return true
+		}
 		// Parent request ID header (for linking MCP tool calls to parent LLM requests)
 		if keyStr == "x-bf-parent-request-id" {
 			if valueStr := strings.TrimSpace(string(value)); valueStr != "" {
@@ -462,7 +664,6 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, allowDirectKeys bool, mat
 			}
 			return true
 		}
-
 		// Compat header: per-request override of compat plugin settings.
 		// Accepts: "true" (enable all), JSON array of feature names, or ["*"] (enable all).
 		// An empty array [] or absent header means no overrides.
@@ -511,6 +712,11 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, allowDirectKeys bool, mat
 		bifrostCtx.SetValue(schemas.BifrostContextKey(maxim.TagsKey), maximTags)
 	}
 
+	// Store collected dimensions (x-bf-dim-* only) in the context
+	if len(dimensions) > 0 {
+		bifrostCtx.SetValue(schemas.BifrostContextKeyDimensions, dimensions)
+	}
+
 	// Store collected extra headers in the context if any were found
 	if len(extraHeaders) > 0 {
 		bifrostCtx.SetValue(schemas.BifrostContextKeyExtraHeaders, extraHeaders)
@@ -530,66 +736,140 @@ func ConvertToBifrostContext(ctx *fasthttp.RequestCtx, allowDirectKeys bool, mat
 	})
 	bifrostCtx.SetValue(schemas.BifrostContextKeyRequestHeaders, allHeaders)
 
-	// Extract per-user MCP OAuth user identifier from X-Bf-User-Id header
-	if mcpUserID := string(ctx.Request.Header.Peek("X-Bf-User-Id")); mcpUserID != "" {
-		bifrostCtx.SetValue(schemas.BifrostContextKeyMCPUserID, mcpUserID)
+	// Session stickiness: an explicit x-bf-session-id wins, otherwise the
+	// harness's own session header applies, so Claude Code / Codex CLI /
+	// OpenCode traffic gets key stickiness without the caller renaming anything.
+	//
+	// This deliberately runs after the header loop rather than inside it: that
+	// loop is a single pass with early returns, and header order is not
+	// guaranteed, so a harness header arriving first would otherwise beat
+	// x-bf-session-id. allHeaders is already built and already lowercased, so
+	// this costs no extra header iteration, and routing both the explicit and
+	// the harness case through one resolver keeps stickiness and the OTEL
+	// session.id trace attribute in agreement.
+	if sessionID := ResolveSessionIDFromHeaders(allHeaders); sessionID != "" {
+		bifrostCtx.SetValue(schemas.BifrostContextKeySessionID, sessionID)
 	}
 
-	// Build and set OAuth redirect URI for per-user OAuth flows
-	scheme := "http"
-	if ctx.IsTLS() || string(ctx.Request.Header.Peek("X-Forwarded-Proto")) == "https" {
-		scheme = "https"
-	}
-	host := string(ctx.Host())
-	if host != "" {
-		bifrostCtx.SetValue(schemas.BifrostContextKeyOAuthRedirectURI, fmt.Sprintf("%s://%s/api/oauth/callback", scheme, host))
+	// Collect all request query params for downstream use (e.g., governance routing CEL rules
+	// that read params["..."]). Keys are lowercased for case-insensitive lookup.
+	queryArgs := ctx.Request.URI().QueryArgs()
+	if queryArgs.Len() > 0 {
+		allQuery := make(map[string]string, queryArgs.Len())
+		queryArgs.All()(func(key, value []byte) bool {
+			allQuery[strings.ToLower(string(key))] = string(value)
+			return true
+		})
+		bifrostCtx.SetValue(schemas.BifrostContextKeyRequestQuery, allQuery)
 	}
 
-	if allowDirectKeys {
-		// Extract API key from Authorization header (Bearer format), x-api-key, or x-goog-api-key header
+	// Build and set the MCP callback base URL. Used by per-user OAuth (appends
+	// /api/oauth/callback) and per-user headers (appends the workspace submit
+	// path) resolvers when initiating their respective auth flows. Bifrost is
+	// acting as the OAuth client to upstream MCP servers here, so the client-
+	// side override applies.
+	var externalClientURL string
+	if store != nil {
+		externalClientURL = store.GetMCPExternalClientURL()
+	}
+	baseURL := BuildBaseURL(ctx, externalClientURL)
+	if baseURL != "" {
+		bifrostCtx.SetValue(schemas.BifrostContextKeyMCPCallbackBaseURL, baseURL)
+	}
+
+	bifrostCtx.SetValue(schemas.BifrostContextKeyAllowPerRequestStorageOverride, allowPerRequestStorageOverride)
+	bifrostCtx.SetValue(schemas.BifrostContextKeyAllowPerRequestRawOverride, allowPerRequestRawOverride)
+
+	// Direct key bypass: requires both the server-side AllowDirectKeys setting and the
+	// per-request x-bf-direct-key: true header. The server setting is the admin opt-in;
+	// the header is the per-request opt-in from the caller.
+	// Enterprise SCIM inference auth runs before this context conversion, so it mirrors
+	// this config/header gate separately to avoid validating provider bearer tokens as
+	// SCIM user JWTs before direct-key extraction can happen here.
+	if store != nil && store.ShouldAllowDirectKeys() && string(ctx.Request.Header.Peek("x-bf-direct-key")) == "true" {
 		var apiKey string
-
-		// TODO: fix plugin data leak
-		// Check Authorization header (Bearer format only - OpenAI style)
 		authHeader := string(ctx.Request.Header.Peek("Authorization"))
 		if authHeader != "" {
-			// Only accept Bearer token format: "Bearer ..."
 			if strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
-				authHeaderValue := strings.TrimSpace(authHeader[7:]) // Remove "Bearer " prefix
+				authHeaderValue := strings.TrimSpace(authHeader[7:])
 				if authHeaderValue != "" && !strings.HasPrefix(strings.ToLower(authHeaderValue), governance.VirtualKeyPrefix) {
 					apiKey = authHeaderValue
 				}
-			} else {
-				apiKey = authHeader
 			}
 		}
-
 		if apiKey == "" {
-			// Check x-api-key (Anthropic style) header if no valid Authorization header found
-			xAPIKey := string(ctx.Request.Header.Peek("x-api-key"))
+			xAPIKey := strings.TrimSpace(string(ctx.Request.Header.Peek("x-api-key")))
 			if xAPIKey != "" && !strings.HasPrefix(strings.ToLower(xAPIKey), governance.VirtualKeyPrefix) {
-				apiKey = strings.TrimSpace(xAPIKey)
+				apiKey = xAPIKey
 			} else {
-				// Check x-goog-api-key (Google Gemini style) header if no valid Authorization header found
-				xGoogleAPIKey := string(ctx.Request.Header.Peek("x-goog-api-key"))
+				xGoogleAPIKey := strings.TrimSpace(string(ctx.Request.Header.Peek("x-goog-api-key")))
 				if xGoogleAPIKey != "" && !strings.HasPrefix(strings.ToLower(xGoogleAPIKey), governance.VirtualKeyPrefix) {
-					apiKey = strings.TrimSpace(xGoogleAPIKey)
+					apiKey = xGoogleAPIKey
 				}
 			}
 		}
-
-		// If we found an API key, create a Key object and store it in context
 		if apiKey != "" {
 			key := schemas.Key{
-				ID:     "header-provided", // Identifier for header-provided keys
-				Value:  *schemas.NewEnvVar(apiKey),
-				Models: schemas.WhiteList{"*"}, // Allow all models
-				Weight: 1.0,                    // Default weight
+				ID:     "header-provided",
+				Name:   "header-provided",
+				Value:  schemas.SecretVar{Val: apiKey},
+				Models: []string{},
+				Weight: 1.0,
 			}
 			bifrostCtx.SetValue(schemas.BifrostContextKeyDirectKey, key)
 		}
 	}
+
 	return bifrostCtx, cancel
+}
+
+// ValidateBaseURL checks that a URL is parseable with both scheme and host —
+// the same gate BuildBaseURL applies before honoring an override. Empty values
+// are accepted (caller decides whether absence is allowed). Logging is the
+// caller's responsibility. The error intentionally omits the offending value:
+// callers may pass URLs resolved from env vars (e.g. `env.MY_SECRET_URL`), so
+// echoing the value back in API responses or logs would let an attacker probe
+// process env state by feeding malformed env-var references.
+func ValidateBaseURL(val string) error {
+	if val == "" {
+		return nil
+	}
+	parsed, err := url.Parse(val)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return fmt.Errorf("must be a fully-qualified URL with scheme and host (e.g. https://proxy.example.com)")
+	}
+	return nil
+}
+
+// BuildBaseURL returns the effective base URL for OAuth callbacks and metadata discovery.
+// When externalBaseURL is non-empty (set via config/UI/API), it takes priority so that
+// deployments behind a reverse proxy advertise the proxy's public URL rather than the
+// internal Host header seen by Bifrost.
+func BuildBaseURL(ctx *fasthttp.RequestCtx, externalBaseURL string) string {
+	if override := strings.TrimRight(strings.TrimSpace(externalBaseURL), "/"); override != "" {
+		if parsed, err := url.Parse(override); err == nil && parsed.Scheme != "" && parsed.Host != "" {
+			return override
+		}
+	}
+	scheme := "http"
+	xfProto := strings.ToLower(strings.TrimSpace(string(ctx.Request.Header.Peek("X-Forwarded-Proto"))))
+	if comma := strings.IndexByte(xfProto, ','); comma >= 0 {
+		xfProto = strings.TrimSpace(xfProto[:comma])
+	}
+	// x-bf-forwarded-proto is honored for setups where a managed LB overwrites the
+	// standard X-Forwarded-Proto (e.g. AWS L4 NLB -> ALB hops); the edge injects it.
+	xbfProto := strings.ToLower(strings.TrimSpace(string(ctx.Request.Header.Peek("x-bf-forwarded-proto"))))
+	if comma := strings.IndexByte(xbfProto, ','); comma >= 0 {
+		xbfProto = strings.TrimSpace(xbfProto[:comma])
+	}
+	if ctx.IsTLS() || xfProto == "https" || xbfProto == "https" {
+		scheme = "https"
+	}
+	host := string(ctx.Host())
+	if host == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s://%s", scheme, host)
 }
 
 // BuildHTTPRequestFromFastHTTP creates an HTTPRequest from fasthttp context for streaming handlers.

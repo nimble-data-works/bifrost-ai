@@ -9,6 +9,7 @@ import (
 	"github.com/bytedance/sonic"
 	providerUtils "github.com/maximhq/bifrost/core/providers/utils"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/tidwall/sjson"
 )
 
 const MinMaxCompletionTokens = 16
@@ -72,6 +73,49 @@ func (r *OpenAIEmbeddingRequest) SetExtraParams(params map[string]interface{}) {
 	r.EmbeddingParameters.ExtraParams = params
 }
 
+// OpenAIRerankRequest represents an OpenAI-compatible rerank request
+type OpenAIRerankRequest struct {
+	Model           string                   `json:"model"`
+	Query           string                   `json:"query"`
+	Documents       []schemas.RerankDocument `json:"documents"`
+	TopN            *int                     `json:"top_n,omitempty"`
+	MaxTokensPerDoc *int                     `json:"max_tokens_per_doc,omitempty"`
+	Priority        *int                     `json:"priority,omitempty"`
+	ExtraParams     map[string]interface{}   `json:"-"` // Optional: Extra parameters
+}
+
+func (r *OpenAIRerankRequest) GetExtraParams() map[string]interface{} {
+	return r.ExtraParams
+}
+
+// OpenAIRerankResponse represents an OpenAI-compatible rerank response
+type OpenAIRerankResponse struct {
+	ID      string                       `json:"id"`
+	Results []OpenAIRerankResponseResult `json:"results"`
+	Meta    *OpenAIRerankMeta            `json:"meta,omitempty"`
+	Usage   *schemas.BifrostLLMUsage     `json:"usage,omitempty"`
+}
+
+// OpenAIRerankResponseResult represents a single ranked document in a rerank response
+type OpenAIRerankResponseResult struct {
+	Index          int             `json:"index"`
+	RelevanceScore float64         `json:"relevance_score"`
+	Document       json.RawMessage `json:"document,omitempty"`
+}
+
+// OpenAIRerankMeta captures Cohere-style rerank billing/token metadata
+type OpenAIRerankMeta struct {
+	BilledUnits *OpenAIRerankTokenUsage `json:"billed_units,omitempty"`
+	Tokens      *OpenAIRerankTokenUsage `json:"tokens,omitempty"`
+}
+
+// OpenAIRerankTokenUsage represents token/billing counts reported by rerank upstreams
+type OpenAIRerankTokenUsage struct {
+	InputTokens  *int64 `json:"input_tokens,omitempty"`
+	OutputTokens *int64 `json:"output_tokens,omitempty"`
+	SearchUnits  *int64 `json:"search_units,omitempty"`
+}
+
 // OpenAIChatRequest represents an OpenAI chat completion request
 type OpenAIChatRequest struct {
 	Model    string          `json:"model"`
@@ -86,6 +130,10 @@ type OpenAIChatRequest struct {
 	// NOTE: MaxCompletionTokens is a new replacement for max_tokens but some providers still use max_tokens.
 	// This Field is populated only for such providers and is NOT to be used externally.
 	MaxTokens *int `json:"max_tokens,omitempty"`
+
+	// Provider is the originating provider, used for provider-specific marshalling
+	// (e.g. preserving cache_control for OpenRouter). Not serialized to wire.
+	Provider schemas.ModelProvider `json:"-"`
 
 	// Bifrost specific field (only parsed when converting from Provider -> Bifrost request)
 	Fallbacks   []string               `json:"fallbacks,omitempty"`
@@ -117,8 +165,19 @@ type OpenAIMessage struct {
 
 // OpenAIChatAssistantMessage represents an OpenAI chat assistant message
 type OpenAIChatAssistantMessage struct {
-	Refusal     *string                                  `json:"refusal,omitempty"`
-	Reasoning   *string                                  `json:"reasoning_content,omitempty"`
+	Refusal   *string `json:"refusal,omitempty"`
+	Reasoning *string `json:"reasoning_content,omitempty"`
+
+	// ReasoningAlias and ReasoningDetails capture the other two spellings callers use to
+	// replay assistant reasoning: OpenRouter-style "reasoning" and "reasoning_details".
+	//
+	// These are inbound-only. ConvertBifrostMessagesToOpenAIMessages is the sole
+	// construction site on the outbound path and never populates them, so they stay nil
+	// there and omitempty keeps them off the wire for every provider. Read them via
+	// ConvertOpenAIMessagesToBifrostMessages, which folds them into the Bifrost schema.
+	ReasoningAlias   *string                        `json:"reasoning,omitempty"`
+	ReasoningDetails []schemas.ChatReasoningDetails `json:"reasoning_details,omitempty"`
+
 	Annotations []schemas.ChatAssistantMessageAnnotation `json:"annotations,omitempty"`
 	ToolCalls   []schemas.ChatAssistantMessageToolCall   `json:"tool_calls,omitempty"`
 }
@@ -133,10 +192,17 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 	}
 	type Alias OpenAIChatRequest
 
+	// OpenRouter forwards Anthropic-style cache_control breakpoints to the
+	// underlying model, so we must preserve cache_control (on content blocks
+	// and tools) when targeting OpenRouter. Everything else (citations,
+	// file types, Anthropic server tools, Anthropic-only tool flags) is still
+	// stripped — OpenRouter is otherwise an OpenAI-format endpoint.
+	keepCacheControl := req.Provider == schemas.OpenRouter
+
 	// First pass: check if we need to modify any messages
 	needsCopy := false
 	for _, msg := range req.Messages {
-		if hasFieldsToStripInChatMessage(msg) {
+		if hasFieldsToStripInChatMessage(msg, keepCacheControl) {
 			needsCopy = true
 			break
 		}
@@ -147,7 +213,7 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 	if needsCopy {
 		processedMessages = make([]OpenAIMessage, len(req.Messages))
 		for i, msg := range req.Messages {
-			if !hasFieldsToStripInChatMessage(msg) {
+			if !hasFieldsToStripInChatMessage(msg, keepCacheControl) {
 				// No modification needed, use original
 				processedMessages[i] = msg
 				continue
@@ -156,21 +222,50 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 			// Copy message
 			processedMessages[i] = msg
 
+			// Strip the Bifrost-extension citation text from assistant annotations
+			if msg.OpenAIChatAssistantMessage != nil {
+				needsAnnotationStrip := false
+				for _, annotation := range msg.OpenAIChatAssistantMessage.Annotations {
+					if annotation.URLCitation.Text != nil {
+						needsAnnotationStrip = true
+						break
+					}
+				}
+				if needsAnnotationStrip {
+					assistantCopy := *msg.OpenAIChatAssistantMessage
+					assistantCopy.Annotations = make([]schemas.ChatAssistantMessageAnnotation, len(msg.OpenAIChatAssistantMessage.Annotations))
+					for j, annotation := range msg.OpenAIChatAssistantMessage.Annotations {
+						annotationCopy := annotation
+						annotationCopy.URLCitation.Text = nil
+						assistantCopy.Annotations[j] = annotationCopy
+					}
+					processedMessages[i].OpenAIChatAssistantMessage = &assistantCopy
+				}
+			}
+
 			// Strip CacheControl and FileType from content blocks if needed
 			if msg.Content != nil && msg.Content.ContentBlocks != nil {
 				contentCopy := *msg.Content
 				contentCopy.ContentBlocks = make([]schemas.ChatContentBlock, len(msg.Content.ContentBlocks))
 				for j, block := range msg.Content.ContentBlocks {
-					needsBlockCopy := block.CacheControl != nil || block.Citations != nil || (block.File != nil && block.File.FileType != nil)
+					stripBlockCacheControl := block.CacheControl != nil && !keepCacheControl
+					needsBlockCopy := stripBlockCacheControl || block.Citations != nil || (block.File != nil && (block.File.FileType != nil || block.File.FileURL != nil))
 					if needsBlockCopy {
 						blockCopy := block
-						blockCopy.CacheControl = nil
+						if stripBlockCacheControl {
+							blockCopy.CacheControl = nil
+						}
 						blockCopy.Citations = nil
-						// Strip FileType and FileURL from file block
-						if blockCopy.File != nil && (blockCopy.File.FileType != nil || blockCopy.File.FileURL != nil) {
+						// Strip file_type: it is a Bifrost extension, not part of any
+						// OpenAI-shaped wire format. file_url is deliberately NOT stripped.
+						// Dropping it produced {"type":"file","file":{}} and an upstream
+						// complaint about a missing file_id, hiding the fact that a source
+						// was discarded. Providers that cannot take a URL now say so by
+						// name, and any OpenAI-compatible endpoint that does accept one
+						// keeps working without a Bifrost change.
+						if blockCopy.File != nil && blockCopy.File.FileType != nil {
 							fileCopy := *blockCopy.File
 							fileCopy.FileType = nil
-							fileCopy.FileURL = nil
 							blockCopy.File = &fileCopy
 						}
 						contentCopy.ContentBlocks[j] = blockCopy
@@ -196,7 +291,8 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 	if len(req.Tools) > 0 {
 		needsToolChange := false
 		for _, tool := range req.Tools {
-			if tool.CacheControl != nil || isAnthropicServerToolShape(tool) || hasAnthropicOnlyToolFlags(tool) {
+			stripToolCacheControl := tool.CacheControl != nil && !keepCacheControl
+			if stripToolCacheControl || isAnthropicServerToolShape(tool) || hasAnthropicOnlyToolFlags(tool) {
 				needsToolChange = true
 				break
 			}
@@ -210,12 +306,15 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 				if isAnthropicServerToolShape(tool) {
 					continue
 				}
-				if tool.CacheControl == nil && !hasAnthropicOnlyToolFlags(tool) {
+				stripToolCacheControl := tool.CacheControl != nil && !keepCacheControl
+				if !stripToolCacheControl && !hasAnthropicOnlyToolFlags(tool) {
 					processedTools = append(processedTools, tool)
 					continue
 				}
 				toolCopy := tool
-				toolCopy.CacheControl = nil
+				if stripToolCacheControl {
+					toolCopy.CacheControl = nil
+				}
 				toolCopy.DeferLoading = nil
 				toolCopy.AllowedCallers = nil
 				toolCopy.InputExamples = nil
@@ -245,6 +344,8 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 		// Shadow the embedded "reasoning" field and omit it
 		Reasoning       *schemas.ChatReasoning `json:"reasoning,omitempty"`
 		ReasoningEffort *string                `json:"reasoning_effort,omitempty"`
+		// Shadow the embedded "web_search_options" field to strip the Bifrost-extension filters
+		WebSearchOptions *schemas.ChatWebSearchOptions `json:"web_search_options,omitempty"`
 	}{
 		Alias:    (*Alias)(req),
 		Messages: processedMessages,
@@ -255,6 +356,15 @@ func (req *OpenAIChatRequest) MarshalJSON() ([]byte, error) {
 
 	if req.Reasoning != nil && req.Reasoning.Effort != nil {
 		aux.ReasoningEffort = req.Reasoning.Effort
+	}
+
+	if req.ChatParameters.WebSearchOptions != nil {
+		aux.WebSearchOptions = req.ChatParameters.WebSearchOptions
+		if aux.WebSearchOptions.Filters != nil {
+			optionsCopy := *req.ChatParameters.WebSearchOptions
+			optionsCopy.Filters = nil
+			aux.WebSearchOptions = &optionsCopy
+		}
 	}
 
 	return providerUtils.MarshalSorted(aux)
@@ -340,7 +450,11 @@ func (r *OpenAIResponsesRequestInput) MarshalJSON() ([]byte, error) {
 
 		// If no CacheControl found anywhere, marshal as-is
 		if !needsCopy {
-			return providerUtils.MarshalSorted(r.OpenAIResponsesRequestInputArray)
+			data, err := providerUtils.MarshalSorted(r.OpenAIResponsesRequestInputArray)
+			if err != nil {
+				return nil, err
+			}
+			return stripCompactionItemSummary(data, r.OpenAIResponsesRequestInputArray), nil
 		}
 
 		// Only copy messages that have CacheControl
@@ -498,9 +612,29 @@ func (r *OpenAIResponsesRequestInput) MarshalJSON() ([]byte, error) {
 				}
 			}
 		}
-		return providerUtils.MarshalSorted(messagesCopy)
+		data, err := providerUtils.MarshalSorted(messagesCopy)
+		if err != nil {
+			return nil, err
+		}
+		return stripCompactionItemSummary(data, messagesCopy), nil
 	}
 	return providerUtils.MarshalSorted(nil)
+}
+
+// stripCompactionItemSummary removes the "summary" field from compaction input items.
+// OpenAI's Responses API rejects "summary" on a compaction item ("Unknown parameter:
+// input[N].summary"). Bifrost has no first-class compaction item model, so the item's
+// encrypted_content rides the embedded *ResponsesReasoning, whose (no-omitempty) Summary
+// re-injects "summary": null. Reasoning items legitimately carry summary and are left intact.
+func stripCompactionItemSummary(data []byte, items []schemas.ResponsesMessage) []byte {
+	for i, msg := range items {
+		if msg.Type != nil && *msg.Type == schemas.ResponsesMessageTypeCompaction {
+			if updated, err := sjson.DeleteBytes(data, fmt.Sprintf("%d.summary", i)); err == nil {
+				data = updated
+			}
+		}
+	}
+	return data
 }
 
 // Helper function to check if a chat message has any CacheControl fields or FileType in file blocks
@@ -532,7 +666,8 @@ func hasAnthropicOnlyResponsesToolFlags(t schemas.ResponsesTool) bool {
 	return t.DeferLoading != nil ||
 		len(t.AllowedCallers) > 0 ||
 		len(t.InputExamples) > 0 ||
-		t.EagerInputStreaming != nil
+		t.EagerInputStreaming != nil ||
+		(t.ResponsesToolCodeInterpreter != nil && t.ResponsesToolCodeInterpreter.Version != nil)
 }
 
 // isAnthropicOnlyResponsesToolType reports whether the tool type exists only
@@ -550,16 +685,23 @@ func isAnthropicOnlyResponsesToolType(t schemas.ResponsesTool) bool {
 		t.Type == schemas.ResponsesToolTypeMemory
 }
 
-func hasFieldsToStripInChatMessage(msg OpenAIMessage) bool {
+func hasFieldsToStripInChatMessage(msg OpenAIMessage, keepCacheControl bool) bool {
 	if msg.Content != nil && msg.Content.ContentBlocks != nil {
 		for _, block := range msg.Content.ContentBlocks {
-			if block.CacheControl != nil {
+			if block.CacheControl != nil && !keepCacheControl {
 				return true
 			}
 			if block.Citations != nil {
 				return true
 			}
-			if block.File != nil && (block.File.FileType != nil || block.File.FileURL != nil) {
+			if block.File != nil && block.File.FileType != nil {
+				return true
+			}
+		}
+	}
+	if msg.OpenAIChatAssistantMessage != nil {
+		for _, annotation := range msg.OpenAIChatAssistantMessage.Annotations {
+			if annotation.URLCitation.Text != nil {
 				return true
 			}
 		}
@@ -706,7 +848,8 @@ type OpenAIResponsesRequest struct {
 	schemas.ResponsesParameters
 	Stream *bool `json:"stream,omitempty"`
 
-	// Bifrost specific field (only parsed when converting from Provider -> Bifrost request)
+	// Bifrost specific fields (not serialized to wire)
+	Provider    schemas.ModelProvider  `json:"-"` // originating provider, used for provider-specific filtering
 	Fallbacks   []string               `json:"fallbacks,omitempty"`
 	ExtraParams map[string]interface{} `json:"-"` // Optional: Extra parameters
 }
@@ -760,6 +903,11 @@ func (resp *OpenAIResponsesRequest) MarshalJSON() ([]byte, error) {
 				toolCopy.AllowedCallers = nil
 				toolCopy.InputExamples = nil
 				toolCopy.EagerInputStreaming = nil
+				if toolCopy.ResponsesToolCodeInterpreter != nil && toolCopy.ResponsesToolCodeInterpreter.Version != nil {
+					ciCopy := *toolCopy.ResponsesToolCodeInterpreter
+					ciCopy.Version = nil
+					toolCopy.ResponsesToolCodeInterpreter = &ciCopy
+				}
 				processedTools = append(processedTools, toolCopy)
 			}
 		} else {
@@ -794,6 +942,8 @@ func (resp *OpenAIResponsesRequest) MarshalJSON() ([]byte, error) {
 			Effort:          resp.Reasoning.Effort,
 			GenerateSummary: resp.Reasoning.GenerateSummary,
 			Summary:         resp.Reasoning.Summary,
+			Context:         resp.Reasoning.Context,
+			Mode:            resp.Reasoning.Mode,
 			MaxTokens:       nil, // Always set to nil
 		}
 	}
@@ -989,8 +1139,9 @@ var ValidOpenAIVideoSizes = map[string]bool{
 
 // OpenAIVideoGenerationRequest is the request body for OpenAI video generation.
 type OpenAIVideoGenerationRequest struct {
-	Prompt         string `json:"prompt"`                    // Text prompt that describes the video to generate (max 32000, min 1)
-	InputReference []byte `json:"input_reference,omitempty"` // Optional image reference file that guides generation
+	Prompt         string  `json:"prompt"`                    // Text prompt that describes the video to generate (max 32000, min 1)
+	InputReference []byte  `json:"input_reference,omitempty"` // Optional image reference file that guides generation
+	VideoURI       *string `json:"video_uri,omitempty"`       // Optional source video for video-to-video
 
 	Model string `json:"model"` // Video generation model (defaults to sora-2)
 
@@ -1003,6 +1154,35 @@ type OpenAIVideoGenerationRequest struct {
 // GetExtraParams implements the ExtraParamsGetter interface
 func (req *OpenAIVideoGenerationRequest) GetExtraParams() map[string]interface{} {
 	return req.ExtraParams
+}
+
+// OpenAIVideoEditRequest is the request body for OpenAI video edits. The source video is either an
+// uploaded file, sent as multipart, or a reference to a completed video, sent as JSON.
+type OpenAIVideoEditRequest struct {
+	Prompt string                    `json:"prompt"` // Text prompt describing how to edit the source video
+	Video  OpenAIVideoEditVideoInput `json:"video"`  // Source video: uploaded bytes or a video reference
+
+	Model string `json:"model,omitempty"` // Inferred from the source video when it is referenced by ID
+
+	// Provider is resolved by the transport from the provider query parameter, the x-model-provider
+	// header, or a provider suffix on the source video ID. The official SDKs send no model on this
+	// route, so it is often the only routing signal available.
+	Provider schemas.ModelProvider `json:"-"`
+
+	Fallbacks   []string               `json:"fallbacks,omitempty"`
+	ExtraParams map[string]interface{} `json:"-"`
+}
+
+// OpenAIVideoEditVideoInput is the "video" field, which is overloaded: a file part on a multipart
+// request, or an object carrying the ID of a completed video on a JSON one.
+type OpenAIVideoEditVideoInput struct {
+	ID    string `json:"id,omitempty"`
+	Bytes []byte `json:"-"`
+}
+
+// GetExtraParams implements the ExtraParamsGetter interface
+func (r *OpenAIVideoEditRequest) GetExtraParams() map[string]interface{} {
+	return r.ExtraParams
 }
 
 // OpenAIVideoRemixRequest represents an OpenAI video remix request

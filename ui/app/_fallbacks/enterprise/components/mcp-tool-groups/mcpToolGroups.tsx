@@ -1,16 +1,13 @@
-import { CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import PageTitle from "@/components/pageTitle";
 import { ToolCase } from "lucide-react";
 import ContactUsView from "../views/contactUsView";
 
 export default function MCPToolGroups() {
 	return (
 		<>
-			<CardHeader className="mb-4 px-0">
-				<CardTitle>
-					<h1 className="text-foreground text-lg font-semibold">MCP tool groups</h1>
-				</CardTitle>
-				<CardDescription>Configure tool groups for MCP servers to organize and govern tools.</CardDescription>
-			</CardHeader>
+			{/* The name and description live in the topbar, like every other page —
+			    an inline <h2> here would just repeat the title shown above it. */}
+			<PageTitle title="MCP Tool Groups">Configure tool groups for MCP servers to organize and govern tools.</PageTitle>
 			<div className="rounded-sm border">
 				<div className="flex w-full flex-col items-center justify-center py-16">
 					<ContactUsView

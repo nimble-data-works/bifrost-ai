@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/google/uuid"
 	bifrost "github.com/maximhq/bifrost/core"
 	"github.com/maximhq/bifrost/core/providers/bedrock"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -95,6 +94,7 @@ func createBedrockConverseStreamRouteConfig(pathPrefix string, handlerStore lib.
 			return bedrock.ToBedrockError(err)
 		},
 		StreamConfig: &StreamConfig{
+			ErrorConverter: bedrockStreamErrorConverter,
 			ResponsesStreamResponseConverter: func(ctx *schemas.BifrostContext, resp *schemas.BifrostResponsesStreamResponse) (string, interface{}, error) {
 				bedrockEvent, err := bedrock.ToBedrockConverseStreamResponse(resp)
 				if err != nil {
@@ -155,6 +155,7 @@ func createBedrockInvokeWithResponseStreamRouteConfig(pathPrefix string, handler
 			return bedrock.ToBedrockError(err)
 		},
 		StreamConfig: &StreamConfig{
+			ErrorConverter: bedrockStreamErrorConverter,
 			TextStreamResponseConverter: func(ctx *schemas.BifrostContext, resp *schemas.BifrostTextCompletionResponse) (string, interface{}, error) {
 				if resp == nil {
 					return "", nil, nil
@@ -177,6 +178,11 @@ func createBedrockInvokeWithResponseStreamRouteConfig(pathPrefix string, handler
 		},
 		PreCallback: bedrockPreCallback(handlerStore),
 	}
+}
+
+func bedrockStreamErrorConverter(ctx *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
+	errorPayload := bedrock.ToBedrockError(err)
+	return newBedrockEventStreamException(errorPayload.Type, errorPayload.Message)
 }
 
 // createBedrockInvokeRouteConfig creates a route configuration for the Bedrock Invoke API endpoint
@@ -256,7 +262,7 @@ func createBedrockInvokeRouteConfig(pathPrefix string, handlerStore lib.HandlerS
 			return bedrock.ToBedrockInvokeMessagesResponse(ctx, resp)
 		},
 		EmbeddingResponseConverter: func(ctx *schemas.BifrostContext, resp *schemas.BifrostEmbeddingResponse) (interface{}, error) {
-			return bedrock.ToBedrockEmbeddingInvokeResponse(resp)
+			return bedrock.ToBedrockEmbeddingInvokeResponse(ctx, resp)
 		},
 		ImageGenerationResponseConverter: func(ctx *schemas.BifrostContext, resp *schemas.BifrostImageGenerationResponse) (interface{}, error) {
 			return bedrock.ToBedrockInvokeImagesResponse(ctx, resp)
@@ -290,12 +296,12 @@ func createBedrockRerankRouteConfig(pathPrefix string, handlerStore lib.HandlerS
 			return nil, errors.New("invalid rerank request type")
 		},
 		RerankResponseConverter: func(ctx *schemas.BifrostContext, resp *schemas.BifrostRerankResponse) (interface{}, error) {
-			if resp.ExtraFields.Provider == schemas.Bedrock {
-				if resp.ExtraFields.RawResponse != nil {
-					return resp.ExtraFields.RawResponse, nil
-				}
+			// Only return raw response for native Bedrock calls
+			// For cross-provider routing, always convert to Bedrock format
+			if resp.ExtraFields.RawResponse != nil && resp.ExtraFields.Provider == schemas.Bedrock {
+				return resp.ExtraFields.RawResponse, nil
 			}
-			return resp, nil
+			return bedrock.ToBedrockRerankResponse(resp), nil
 		},
 		ErrorConverter: func(ctx *schemas.BifrostContext, err *schemas.BifrostError) interface{} {
 			return bedrock.ToBedrockError(err)
@@ -597,58 +603,9 @@ func createBedrockBatchRouteConfigs(pathPrefix string, handlerStore lib.HandlerS
 	return routes
 }
 
-// bedrockBatchPreCallback returns a pre-callback for Bedrock batch create requests
+// bedrockBatchPreCallback returns a pre-callback for Bedrock batch create requests.
 func bedrockBatchPreCallback(handlerStore lib.HandlerStore) func(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, req interface{}) error {
 	return func(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, req interface{}) error {
-		// Handle direct key authentication if allowed
-		if !handlerStore.ShouldAllowDirectKeys() {
-			return nil
-		}
-
-		// Check for Bedrock API Key (alternative to AWS Credentials)
-		apiKey := string(ctx.Request.Header.Peek("x-bf-bedrock-api-key"))
-
-		// Check for AWS Credentials
-		accessKey := string(ctx.Request.Header.Peek("x-bf-bedrock-access-key"))
-		secretKey := string(ctx.Request.Header.Peek("x-bf-bedrock-secret-key"))
-		region := string(ctx.Request.Header.Peek("x-bf-bedrock-region"))
-		sessionToken := string(ctx.Request.Header.Peek("x-bf-bedrock-session-token"))
-
-		if apiKey != "" {
-			key := schemas.Key{
-				ID:               uuid.New().String(),
-				Value:            *schemas.NewEnvVar(apiKey),
-				BedrockKeyConfig: &schemas.BedrockKeyConfig{},
-			}
-			if region != "" {
-				key.BedrockKeyConfig.Region = schemas.NewEnvVar(region)
-			}
-			bifrostCtx.SetValue(schemas.BifrostContextKeyDirectKey, key)
-			return nil
-		}
-
-		if accessKey != "" && secretKey != "" {
-			if region == "" {
-				return errors.New("x-bf-bedrock-region header is required when using direct keys")
-			}
-
-			key := schemas.Key{
-				ID: uuid.New().String(),
-				BedrockKeyConfig: &schemas.BedrockKeyConfig{
-					AccessKey: *schemas.NewEnvVar(accessKey),
-					SecretKey: *schemas.NewEnvVar(secretKey),
-				},
-			}
-
-			key.BedrockKeyConfig.Region = schemas.NewEnvVar(region)
-
-			if sessionToken != "" {
-				key.BedrockKeyConfig.SessionToken = schemas.NewEnvVar(sessionToken)
-			}
-
-			bifrostCtx.SetValue(schemas.BifrostContextKeyDirectKey, key)
-		}
-
 		return nil
 	}
 }
@@ -1207,7 +1164,7 @@ func s3ListObjectsV2PostCallback(ctx *fasthttp.RequestCtx, req interface{}, resp
 }
 
 // bedrockPreCallback returns a pre-callback that extracts model ID and handles direct authentication
-func bedrockPreCallback(handlerStore lib.HandlerStore) func(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, req interface{}) error {
+func bedrockPreCallback(_ lib.HandlerStore) func(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, req interface{}) error {
 	return func(ctx *fasthttp.RequestCtx, bifrostCtx *schemas.BifrostContext, req interface{}) error {
 		// Extract modelId from path parameter
 		modelIDVal := ctx.UserValue("modelId")
@@ -1255,59 +1212,6 @@ func bedrockPreCallback(handlerStore lib.HandlerStore) func(ctx *fasthttp.Reques
 			r.ModelID = fullModelID
 		default:
 			return errors.New("invalid request type for bedrock model extraction")
-		}
-
-		// Handle direct key authentication if allowed
-		if !handlerStore.ShouldAllowDirectKeys() {
-			return nil
-		}
-
-		// Check for Bedrock API Key (alternative to AWS Credentials)
-		apiKey := string(ctx.Request.Header.Peek("x-bf-bedrock-api-key"))
-
-		// Check for AWS Credentials
-		accessKey := string(ctx.Request.Header.Peek("x-bf-bedrock-access-key"))
-		secretKey := string(ctx.Request.Header.Peek("x-bf-bedrock-secret-key"))
-		region := string(ctx.Request.Header.Peek("x-bf-bedrock-region"))
-		sessionToken := string(ctx.Request.Header.Peek("x-bf-bedrock-session-token"))
-
-		if apiKey != "" {
-			// Case 1: API Key Authentication
-			key := schemas.Key{
-				ID:    uuid.New().String(),
-				Value: *schemas.NewEnvVar(apiKey),
-				// BedrockKeyConfig is required by the provider even if using API Key
-				BedrockKeyConfig: &schemas.BedrockKeyConfig{},
-			}
-
-			if region != "" {
-				key.BedrockKeyConfig.Region = schemas.NewEnvVar(region)
-			}
-			bifrostCtx.SetValue(schemas.BifrostContextKeyDirectKey, key)
-			return nil
-		} else if accessKey != "" && secretKey != "" {
-			// Case 2: AWS Credentials Authentication
-			if region == "" {
-				return errors.New("x-bf-bedrock-region header is required when using direct keys")
-			}
-
-			key := schemas.Key{
-				ID: uuid.New().String(),
-				BedrockKeyConfig: &schemas.BedrockKeyConfig{
-					AccessKey: *schemas.NewEnvVar(accessKey),
-					SecretKey: *schemas.NewEnvVar(secretKey),
-				},
-			}
-
-			if region != "" {
-				key.BedrockKeyConfig.Region = schemas.NewEnvVar(region)
-			}
-
-			if sessionToken != "" {
-				key.BedrockKeyConfig.SessionToken = schemas.NewEnvVar(sessionToken)
-			}
-
-			bifrostCtx.SetValue(schemas.BifrostContextKeyDirectKey, key)
 		}
 
 		return nil

@@ -2,18 +2,24 @@ package tracing
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
 type testRealtimeObservabilityPlugin struct {
-	injected chan *schemas.Trace
+	injected        chan *schemas.Trace
+	injectedPayload chan string
 }
 
 func (p *testRealtimeObservabilityPlugin) GetName() string { return "test-observability" }
 func (p *testRealtimeObservabilityPlugin) Cleanup() error  { return nil }
+func (p *testRealtimeObservabilityPlugin) PreRequestHook(_ *schemas.BifrostContext, _ *schemas.BifrostRequest) error {
+	return nil
+}
 func (p *testRealtimeObservabilityPlugin) PreLLMHook(_ *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
 	return req, nil, nil
 }
@@ -21,12 +27,24 @@ func (p *testRealtimeObservabilityPlugin) PostLLMHook(_ *schemas.BifrostContext,
 	return resp, bifrostErr, nil
 }
 func (p *testRealtimeObservabilityPlugin) Inject(_ context.Context, trace *schemas.Trace) error {
+	if p.injectedPayload != nil {
+		serialized, err := sonic.MarshalString(trace)
+		if err != nil {
+			return err
+		}
+		p.injectedPayload <- serialized
+		return nil
+	}
 	if trace == nil {
 		p.injected <- nil
 		return nil
 	}
-	traceCopy := *trace
-	p.injected <- &traceCopy
+	// SnapshotForExport, not `*trace`: Trace carries a sync.Mutex, so a struct
+	// copy duplicates the lock (go vet: "assignment copies lock value") and
+	// still shares the Spans slice and attribute maps with the original. The
+	// helper takes the lock and deep-copies spans and maps, which is what a
+	// snapshot handed across a channel actually needs.
+	p.injected <- trace.SnapshotForExport()
 	return nil
 }
 
@@ -42,7 +60,7 @@ func TestTracer_CompleteAndFlushTraceInjectsObservabilityPlugins(t *testing.T) {
 		injected: make(chan *schemas.Trace, 1),
 	}
 
-	tracer.SetObservabilityPlugins([]schemas.ObservabilityPlugin{plugin})
+	tracer.SetObservabilityPlugins([]schemas.ObservabilityPlugin{plugin}, nil)
 	tracer.CompleteAndFlushTrace(traceID)
 
 	select {
@@ -59,6 +77,91 @@ func TestTracer_CompleteAndFlushTraceInjectsObservabilityPlugins(t *testing.T) {
 	}
 }
 
+func TestTracer_CompleteAndFlushTraceRedactsContentBeforeInject(t *testing.T) {
+	store := NewTraceStore(5*time.Minute, nil)
+	defer store.Stop()
+
+	tracer := NewTracer(store, nil, nil)
+	defer tracer.Stop()
+
+	traceID := tracer.CreateTrace("")
+	plugin := &testRealtimeObservabilityPlugin{
+		injectedPayload: make(chan string, 1),
+	}
+	tracer.SetObservabilityPlugins([]schemas.ObservabilityPlugin{plugin}, nil)
+
+	// Store replacements before output attributes are populated. This mirrors
+	// streaming, where the final accumulated output lands near trace completion.
+	tracer.SetTraceRedactionReplacements(traceID, schemas.RedactionPhaseInput, map[string]string{
+		"alex@example.com": "[EMAIL-INPUT]",
+	})
+	tracer.SetTraceRedactionReplacements(traceID, schemas.RedactionPhaseOutput, map[string]string{
+		"alex@example.com": "[EMAIL-OUTPUT]",
+	})
+
+	ctx := context.WithValue(context.Background(), schemas.BifrostContextKeyTraceID, traceID)
+	rootCtx, rootHandle := tracer.StartSpan(ctx, "http-request", schemas.SpanKindHTTPRequest)
+	tracer.SetAttribute(rootHandle, schemas.AttrInputMessages, `{"content":"email alex@example.com"}`)
+	_, childHandle := tracer.StartSpan(rootCtx, "llm-call", schemas.SpanKindLLMCall)
+	tracer.SetAttribute(childHandle, schemas.AttrOutputMessages, `{"content":"reply alex@example.com"}`)
+	tracer.SetAttribute(childHandle, schemas.AttrRequestModel, "gpt-4o-mini")
+
+	tracer.CompleteAndFlushTrace(traceID)
+
+	select {
+	case payload := <-plugin.injectedPayload:
+		if strings.Contains(payload, "alex@example.com") {
+			t.Fatalf("injected trace leaked raw content: %s", payload)
+		}
+		if !strings.Contains(payload, "[EMAIL-INPUT]") {
+			t.Fatalf("injected trace missing input redacted placeholder: %s", payload)
+		}
+		if !strings.Contains(payload, "[EMAIL-OUTPUT]") {
+			t.Fatalf("injected trace missing output redacted placeholder: %s", payload)
+		}
+		if !strings.Contains(payload, "gpt-4o-mini") {
+			t.Fatalf("injected trace should retain non-content attributes: %s", payload)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for observability inject")
+	}
+}
+
+func TestTracer_SetTraceRedactionReplacementsSurvivesLaterObservabilityPlugins(t *testing.T) {
+	store := NewTraceStore(5*time.Minute, nil)
+	defer store.Stop()
+
+	tracer := NewTracer(store, nil, nil)
+	defer tracer.Stop()
+
+	traceID := tracer.CreateTrace("")
+	tracer.SetTraceRedactionReplacements(traceID, schemas.RedactionPhaseInput, map[string]string{
+		"alex@example.com": "[EMAIL-1]",
+	})
+
+	plugin := &testRealtimeObservabilityPlugin{
+		injectedPayload: make(chan string, 1),
+	}
+	tracer.SetObservabilityPlugins([]schemas.ObservabilityPlugin{plugin}, nil)
+
+	ctx := context.WithValue(context.Background(), schemas.BifrostContextKeyTraceID, traceID)
+	_, rootHandle := tracer.StartSpan(ctx, "http-request", schemas.SpanKindHTTPRequest)
+	tracer.SetAttribute(rootHandle, schemas.AttrInputMessages, `{"content":"email alex@example.com"}`)
+	tracer.CompleteAndFlushTrace(traceID)
+
+	select {
+	case payload := <-plugin.injectedPayload:
+		if strings.Contains(payload, "alex@example.com") {
+			t.Fatalf("trace redaction replacements should survive later observability plugin registration: %s", payload)
+		}
+		if !strings.Contains(payload, "[EMAIL-1]") {
+			t.Fatalf("injected trace missing redacted placeholder: %s", payload)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for observability inject")
+	}
+}
+
 func TestTracer_StartSpan_RootSpanWithW3CParent(t *testing.T) {
 	// This is the key test: verifies that when an incoming request has a W3C traceparent header,
 	// the root span in Bifrost correctly links to the upstream service's span.
@@ -72,10 +175,12 @@ func TestTracer_StartSpan_RootSpanWithW3CParent(t *testing.T) {
 	inheritedTraceID := "69538b980000000079943934f90c1d40"
 	externalParentSpanID := "aad09d1659b4c7e3"
 
-	// Create trace with inherited trace ID
+	// Create trace with inherited trace ID. The returned value is a unique
+	// per-request store key, not the inherited ID (issue #5256) — the W3C ID
+	// lives on trace.TraceID for export.
 	traceID := tracer.CreateTrace(inheritedTraceID)
-	if traceID != inheritedTraceID {
-		t.Errorf("CreateTrace() = %q, want inherited trace ID %q", traceID, inheritedTraceID)
+	if traceID == inheritedTraceID {
+		t.Errorf("CreateTrace() = %q, want a unique store key distinct from the inherited trace ID", traceID)
 	}
 
 	// Set up context with trace ID and parent span ID (as middleware would do)
@@ -103,9 +208,13 @@ func TestTracer_StartSpan_RootSpanWithW3CParent(t *testing.T) {
 		t.Errorf("Root span ParentID = %q, want external parent span ID %q", trace.RootSpan.ParentID, externalParentSpanID)
 	}
 
-	// Verify trace ID is preserved
+	// The exported W3C trace ID is preserved on both the trace and its spans;
+	// only the store key returned by CreateTrace is the per-request handle.
+	if trace.TraceID != inheritedTraceID {
+		t.Errorf("trace.TraceID = %q, want inherited %q", trace.TraceID, inheritedTraceID)
+	}
 	if trace.RootSpan.TraceID != inheritedTraceID {
-		t.Errorf("Root span TraceID = %q, want %q", trace.RootSpan.TraceID, inheritedTraceID)
+		t.Errorf("Root span TraceID = %q, want inherited %q", trace.RootSpan.TraceID, inheritedTraceID)
 	}
 
 	// Verify context has span ID for child span creation
@@ -308,6 +417,150 @@ func TestTracer_SetAttribute(t *testing.T) {
 	}
 }
 
+// A cancelled stream reaches PopulateLLMResponseAttributes with an accumulated
+// response whose usage exists but reads zero (the final usage chunk never
+// arrived) and an error carrying the authoritative BilledUsage. The response
+// side's zero aggregates must not survive onto the span: PopulateErrorAttributes
+// gates its emissions on > 0, so a details-only BilledUsage would otherwise
+// leave a false zero in gen_ai.usage.*.
+func TestTracer_PopulateLLMResponseAttributesDropsZeroAggregatesWhenBilled(t *testing.T) {
+	store := NewTraceStore(5*time.Minute, nil)
+	defer store.Stop()
+
+	tracer := NewTracer(store, nil, nil)
+	defer tracer.Stop()
+
+	traceID := tracer.CreateTrace("")
+	ctx := context.WithValue(context.Background(), schemas.BifrostContextKeyTraceID, traceID)
+	_, handle := tracer.StartSpan(ctx, "llm.call", schemas.SpanKindLLMCall)
+
+	resp := &schemas.BifrostResponse{
+		ChatResponse: &schemas.BifrostChatResponse{
+			Usage: &schemas.BifrostLLMUsage{PromptTokens: 0, CompletionTokens: 0, TotalTokens: 0},
+		},
+	}
+	bifrostErr := &schemas.BifrostError{Error: &schemas.ErrorField{Message: "client cancelled the stream"}}
+	bifrostErr.ExtraFields.RequestType = schemas.ChatCompletionStreamRequest
+	bifrostErr.ExtraFields.BilledUsage = &schemas.BifrostLLMUsage{
+		PromptTokensDetails: &schemas.ChatPromptTokensDetails{
+			CachedWriteTokenDetails: &schemas.ChatCachedWriteTokenDetails{CachedWriteTokens5m: 120},
+		},
+	}
+
+	bctx := schemas.NewBifrostContext(context.Background(), time.Time{})
+	tracer.PopulateLLMResponseAttributes(bctx, handle, resp, bifrostErr)
+
+	span := store.GetTrace(traceID).RootSpan
+	for _, key := range []string{schemas.AttrInputTokens, schemas.AttrOutputTokens, schemas.AttrTotalTokens} {
+		if v, ok := span.Attributes[key]; ok {
+			t.Errorf("zero-valued response aggregate %s = %v survived onto the billed failed span", key, v)
+		}
+	}
+	if got := span.Attributes[schemas.AttrPromptTokenDetailsCachedWrite5m]; got != 120 {
+		t.Errorf("attribute %s = %v, want 120", schemas.AttrPromptTokenDetailsCachedWrite5m, got)
+	}
+}
+
+func TestTracer_GetSpanHandleByID_RootSpan(t *testing.T) {
+	store := NewTraceStore(5*time.Minute, nil)
+	defer store.Stop()
+
+	tracer := NewTracer(store, nil, nil)
+	defer tracer.Stop()
+
+	traceID := tracer.CreateTrace("")
+	ctx := context.WithValue(context.Background(), schemas.BifrostContextKeyTraceID, traceID)
+
+	rootCtx, rootHandle := tracer.StartSpan(ctx, "http-request", schemas.SpanKindHTTPRequest)
+	_, childHandle := tracer.StartSpan(rootCtx, "llm-call", schemas.SpanKindLLMCall)
+
+	tracer.SetAttribute(childHandle, "child.attr", "child-value")
+
+	handle := tracer.GetSpanHandleByID(traceID, nil)
+	if handle == nil {
+		t.Fatal("GetSpanHandleByID(traceID, nil) returned nil")
+	}
+	tracer.SetAttribute(handle, "custom.root_attr", "root-value")
+
+	trace := store.GetTrace(traceID)
+	if trace.RootSpan.Attributes["custom.root_attr"] != "root-value" {
+		t.Fatalf("root span custom attr = %v, want root-value", trace.RootSpan.Attributes["custom.root_attr"])
+	}
+	if trace.RootSpan.Attributes["child.attr"] != nil {
+		t.Fatalf("child attr leaked to root span: %v", trace.RootSpan.Attributes["child.attr"])
+	}
+
+	childSpanID := childHandle.(*spanHandle).spanID
+	childSpan := trace.GetSpan(childSpanID)
+	if childSpan.Attributes["custom.root_attr"] != nil {
+		t.Fatalf("root attr leaked to child span: %v", childSpan.Attributes["custom.root_attr"])
+	}
+
+	if rootHandle.(*spanHandle).spanID != trace.RootSpan.SpanID {
+		t.Fatalf("root handle span ID = %q, want %q", rootHandle.(*spanHandle).spanID, trace.RootSpan.SpanID)
+	}
+}
+
+func TestTracer_GetSpanHandleByID_ExplicitSpan(t *testing.T) {
+	store := NewTraceStore(5*time.Minute, nil)
+	defer store.Stop()
+
+	tracer := NewTracer(store, nil, nil)
+	defer tracer.Stop()
+
+	traceID := tracer.CreateTrace("")
+	ctx := context.WithValue(context.Background(), schemas.BifrostContextKeyTraceID, traceID)
+
+	rootCtx, _ := tracer.StartSpan(ctx, "http-request", schemas.SpanKindHTTPRequest)
+	_, childHandle := tracer.StartSpan(rootCtx, "llm-call", schemas.SpanKindLLMCall)
+	childSpanID := childHandle.(*spanHandle).spanID
+
+	handle := tracer.GetSpanHandleByID(traceID, &childSpanID)
+	if handle == nil {
+		t.Fatal("GetSpanHandleByID(traceID, childSpanID) returned nil")
+	}
+	tracer.SetAttribute(handle, "custom.child_attr", "child-value")
+
+	trace := store.GetTrace(traceID)
+	childSpan := trace.GetSpan(childSpanID)
+	if childSpan.Attributes["custom.child_attr"] != "child-value" {
+		t.Fatalf("child span custom attr = %v, want child-value", childSpan.Attributes["custom.child_attr"])
+	}
+	if trace.RootSpan.Attributes["custom.child_attr"] != nil {
+		t.Fatalf("child attr leaked to root span: %v", trace.RootSpan.Attributes["custom.child_attr"])
+	}
+}
+
+func TestTracer_GetSpanHandleByID_MissingInputs(t *testing.T) {
+	store := NewTraceStore(5*time.Minute, nil)
+	defer store.Stop()
+
+	tracer := NewTracer(store, nil, nil)
+	defer tracer.Stop()
+
+	if handle := tracer.GetSpanHandleByID("", nil); handle != nil {
+		t.Fatalf("empty trace ID handle = %v, want nil", handle)
+	}
+	if handle := tracer.GetSpanHandleByID("missing-trace", nil); handle != nil {
+		t.Fatalf("missing trace handle = %v, want nil", handle)
+	}
+
+	traceID := tracer.CreateTrace("")
+	if handle := tracer.GetSpanHandleByID(traceID, nil); handle != nil {
+		t.Fatalf("trace with no root span handle = %v, want nil", handle)
+	}
+
+	missingSpanID := "missing-span"
+	if handle := tracer.GetSpanHandleByID(traceID, &missingSpanID); handle != nil {
+		t.Fatalf("missing span handle = %v, want nil", handle)
+	}
+
+	emptySpanID := ""
+	if handle := tracer.GetSpanHandleByID(traceID, &emptySpanID); handle != nil {
+		t.Fatalf("empty span ID handle = %v, want nil", handle)
+	}
+}
+
 func TestTracer_AddEvent(t *testing.T) {
 	store := NewTraceStore(5*time.Minute, nil)
 	defer store.Stop()
@@ -425,9 +678,13 @@ func TestIntegration_FullDistributedTraceFlow(t *testing.T) {
 			pluginSpan.ParentID, llmSpan.SpanID)
 	}
 
-	// All spans should have the same trace ID
+	// All spans carry the inherited W3C trace identity; the store key returned
+	// by CreateTrace is a separate per-request handle.
 	if httpSpan.TraceID != inheritedTraceID || llmSpan.TraceID != inheritedTraceID || pluginSpan.TraceID != inheritedTraceID {
 		t.Error("All spans should have the inherited trace ID")
+	}
+	if trace.TraceID != inheritedTraceID {
+		t.Errorf("trace.TraceID = %q, want inherited %q", trace.TraceID, inheritedTraceID)
 	}
 
 	t.Logf("Trace structure (for Datadog):")

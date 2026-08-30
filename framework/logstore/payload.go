@@ -2,12 +2,15 @@ package logstore
 
 import (
 	"fmt"
+	"strconv"
 	"time"
 	"unicode/utf8"
 
 	"github.com/bytedance/sonic"
 	"github.com/maximhq/bifrost/core/schemas"
 )
+
+const maxMCPToolInputPreviewRunes = 200
 
 // payloadFields lists the DB column names of large TEXT fields that are
 // offloaded to object storage in hybrid mode. These fields are never needed
@@ -20,6 +23,8 @@ var payloadFields = []string{
 	"responses_output",
 	"embedding_output",
 	"rerank_output",
+	"ocr_input",
+	"ocr_output",
 	"params",
 	"tools",
 	"tool_calls",
@@ -29,6 +34,7 @@ var payloadFields = []string{
 	"image_edit_input",
 	"image_variation_input",
 	"video_generation_input",
+	"video_edit_input",
 	"speech_output",
 	"transcription_output",
 	"image_generation_output",
@@ -39,6 +45,7 @@ var payloadFields = []string{
 	"video_list_output",
 	"video_delete_output",
 	"cache_debug",
+	"guardrail_debug",
 	"token_usage",
 	"error_details",
 	"raw_request",
@@ -51,13 +58,15 @@ var payloadFields = []string{
 // ExtractPayload reads the serialized TEXT payload fields from a Log into a map.
 // The map keys are the DB column names.
 func ExtractPayload(l *Log) map[string]string {
-	m := make(map[string]string, len(payloadFields))
+	m := make(map[string]string, len(payloadFields)+25)
 	m["input_history"] = l.InputHistory
 	m["responses_input_history"] = l.ResponsesInputHistory
 	m["output_message"] = l.OutputMessage
 	m["responses_output"] = l.ResponsesOutput
 	m["embedding_output"] = l.EmbeddingOutput
 	m["rerank_output"] = l.RerankOutput
+	m["ocr_input"] = l.OCRInput
+	m["ocr_output"] = l.OCROutput
 	m["params"] = l.Params
 	m["tools"] = l.Tools
 	m["tool_calls"] = l.ToolCalls
@@ -67,6 +76,7 @@ func ExtractPayload(l *Log) map[string]string {
 	m["image_edit_input"] = l.ImageEditInput
 	m["image_variation_input"] = l.ImageVariationInput
 	m["video_generation_input"] = l.VideoGenerationInput
+	m["video_edit_input"] = l.VideoEditInput
 	m["speech_output"] = l.SpeechOutput
 	m["transcription_output"] = l.TranscriptionOutput
 	m["image_generation_output"] = l.ImageGenerationOutput
@@ -77,6 +87,7 @@ func ExtractPayload(l *Log) map[string]string {
 	m["video_list_output"] = l.VideoListOutput
 	m["video_delete_output"] = l.VideoDeleteOutput
 	m["cache_debug"] = l.CacheDebug
+	m["guardrail_debug"] = l.GuardrailDebug
 	m["token_usage"] = l.TokenUsage
 	m["error_details"] = l.ErrorDetails
 	m["raw_request"] = l.RawRequest
@@ -84,7 +95,52 @@ func ExtractPayload(l *Log) map[string]string {
 	m["passthrough_request_body"] = l.PassthroughRequestBody
 	m["passthrough_response_body"] = l.PassthroughResponseBody
 	m["routing_engine_logs"] = l.RoutingEngineLogs
+	// Metadata is written to the snapshot so consumers reading objects
+	// directly see custom attributes, but it is deliberately NOT part of
+	// payloadFields: it must always stay DB-resident as well (filters,
+	// rankings, log-list display), so ClearPayload never strips it from the
+	// row. NOTE: the snapshot carries the metadata value as of upload time;
+	// subsequent DB updates are NOT reflected in the object store.
+	if l.Metadata != nil && *l.Metadata != "" {
+		m["metadata"] = *l.Metadata
+	}
+	m["provider"] = l.Provider
+	m["model"] = l.Model
+	m["status"] = l.Status
+	m["timestamp"] = l.Timestamp.Format(time.RFC3339Nano)
+	m["selected_key_id"] = l.SelectedKeyID
+	m["selected_key_name"] = l.SelectedKeyName
+	putIfPresent(m, "virtual_key_id", l.VirtualKeyID)
+	putIfPresent(m, "virtual_key_name", l.VirtualKeyName)
+	putIfPresent(m, "user_id", l.UserID)
+	putIfPresent(m, "user_name", l.UserName)
+	putIfPresent(m, "team_id", l.TeamID)
+	putIfPresent(m, "team_name", l.TeamName)
+	putIfPresent(m, "team_ids", l.TeamIDs)
+	putIfPresent(m, "team_names", l.TeamNames)
+	putIfPresent(m, "customer_id", l.CustomerID)
+	putIfPresent(m, "customer_name", l.CustomerName)
+	putIfPresent(m, "customer_ids", l.CustomerIDs)
+	putIfPresent(m, "customer_names", l.CustomerNames)
+	putIfPresent(m, "business_unit_id", l.BusinessUnitID)
+	putIfPresent(m, "business_unit_name", l.BusinessUnitName)
+	putIfPresent(m, "business_unit_ids", l.BusinessUnitIDs)
+	putIfPresent(m, "business_unit_names", l.BusinessUnitNames)
+	if l.Cost != nil {
+		m["cost"] = strconv.FormatFloat(*l.Cost, 'f', -1, 64)
+	}
+	if l.Latency != nil {
+		m["latency"] = strconv.FormatFloat(*l.Latency, 'f', -1, 64)
+	}
 	return m
+}
+
+// putIfPresent sets the key only when v is non-nil and non-empty, so absent
+// attribution stays absent rather than becoming an empty string.
+func putIfPresent(m map[string]string, key string, v *string) {
+	if v != nil && *v != "" {
+		m[key] = *v
+	}
 }
 
 // ClearPayload zeros out both the TEXT payload columns and the Parsed virtual
@@ -92,6 +148,56 @@ func ExtractPayload(l *Log) map[string]string {
 // GORM's BeforeCreate/SerializeFields from re-populating TEXT columns.
 // After calling this, the struct only contains index-weight data suitable
 // for a lightweight DB INSERT.
+// BillingHydrationChunkSize is how many rows a cost recomputation may hydrate at
+// once. Kept deliberately tiny: a hydrated row holds its whole offloaded payload,
+// which can include full message histories and raw request/response bodies, so this
+// is the knob that bounds a recompute worker's peak memory. Billing query pages are
+// capped to the same size because DB-resident modality payloads are materialized by
+// the query before object-store hydration begins.
+const BillingHydrationChunkSize = 3
+
+// BillingHydrationResult reports what one hydration pass actually did, so the caller
+// does not have to infer it from the rows.
+type BillingHydrationResult struct {
+	// Hydrated lists the rows whose pricing inputs were fetched from object storage.
+	// These are the only rows worth persisting via BulkBackfillBillingPayloads: every
+	// other row's inputs already came from the database.
+	Hydrated []string
+	// Unpriceable lists rows whose inputs could not be recovered — for example, a
+	// missing object or unavailable object storage. Callers must skip these rather
+	// than price them from the lossy fallback.
+	Unpriceable []string
+}
+
+// BillingPayloadBackfill carries pricing inputs recovered from object storage that are
+// worth writing back into the row.
+//
+// Deliberately only the two small ones. token_usage is a few hundred bytes of counters
+// and cache_debug a handful of cache-hit fields, so keeping them in the row is cheap and
+// repairs legacy rows written before pricing metadata became unconditionally
+// DB-resident. The modality payloads
+// (image_generation_output above all, which carries base64 image bytes) are exactly what
+// offloading exists to keep out of the database, so they stay in object storage and
+// modality rows keep fetching.
+type BillingPayloadBackfill struct {
+	TokenUsage string
+	CacheDebug string
+}
+
+// ReleaseBillingPayloads drops the payload fields from rows that have already been
+// priced, so a batch never accumulates more than one chunk of them.
+//
+// Safe because pricing is the last thing that reads these: the recalc job keeps only
+// the ID, timestamp and computed cost afterwards, and the rows are never written back
+// (BulkUpdateCost takes an id → CostUpdate map).
+func ReleaseBillingPayloads(logs []*Log) {
+	for _, l := range logs {
+		if l != nil {
+			ClearPayload(l)
+		}
+	}
+}
+
 func ClearPayload(l *Log) {
 	// Clear serialized TEXT columns.
 	l.InputHistory = ""
@@ -100,6 +206,8 @@ func ClearPayload(l *Log) {
 	l.ResponsesOutput = ""
 	l.EmbeddingOutput = ""
 	l.RerankOutput = ""
+	l.OCRInput = ""
+	l.OCROutput = ""
 	l.Params = ""
 	l.Tools = ""
 	l.ToolCalls = ""
@@ -109,6 +217,7 @@ func ClearPayload(l *Log) {
 	l.ImageEditInput = ""
 	l.ImageVariationInput = ""
 	l.VideoGenerationInput = ""
+	l.VideoEditInput = ""
 	l.SpeechOutput = ""
 	l.TranscriptionOutput = ""
 	l.ImageGenerationOutput = ""
@@ -119,6 +228,7 @@ func ClearPayload(l *Log) {
 	l.VideoListOutput = ""
 	l.VideoDeleteOutput = ""
 	l.CacheDebug = ""
+	l.GuardrailDebug = ""
 	l.TokenUsage = ""
 	l.ErrorDetails = ""
 	l.RawRequest = ""
@@ -134,6 +244,8 @@ func ClearPayload(l *Log) {
 	l.ResponsesOutputParsed = nil
 	l.EmbeddingOutputParsed = nil
 	l.RerankOutputParsed = nil
+	l.OCRInputParsed = nil
+	l.OCROutputParsed = nil
 	l.ParamsParsed = nil
 	l.ToolsParsed = nil
 	l.ToolCallsParsed = nil
@@ -143,6 +255,7 @@ func ClearPayload(l *Log) {
 	l.ImageEditInputParsed = nil
 	l.ImageVariationInputParsed = nil
 	l.VideoGenerationInputParsed = nil
+	l.VideoEditInputParsed = nil
 	l.SpeechOutputParsed = nil
 	l.TranscriptionOutputParsed = nil
 	l.ImageGenerationOutputParsed = nil
@@ -153,6 +266,7 @@ func ClearPayload(l *Log) {
 	l.VideoListOutputParsed = nil
 	l.VideoDeleteOutputParsed = nil
 	l.CacheDebugParsed = nil
+	l.GuardrailDebugParsed = nil
 	l.TokenUsageParsed = nil
 	l.ErrorDetailsParsed = nil
 }
@@ -183,6 +297,12 @@ func MergePayloadFromJSON(l *Log, data []byte) error {
 	if v, ok := m["rerank_output"]; ok && v != "" {
 		l.RerankOutput = v
 	}
+	if v, ok := m["ocr_input"]; ok && v != "" {
+		l.OCRInput = v
+	}
+	if v, ok := m["ocr_output"]; ok && v != "" {
+		l.OCROutput = v
+	}
 	if v, ok := m["params"]; ok && v != "" {
 		l.Params = v
 	}
@@ -209,6 +329,9 @@ func MergePayloadFromJSON(l *Log, data []byte) error {
 	}
 	if v, ok := m["video_generation_input"]; ok && v != "" {
 		l.VideoGenerationInput = v
+	}
+	if v, ok := m["video_edit_input"]; ok && v != "" {
+		l.VideoEditInput = v
 	}
 	if v, ok := m["speech_output"]; ok && v != "" {
 		l.SpeechOutput = v
@@ -240,6 +363,9 @@ func MergePayloadFromJSON(l *Log, data []byte) error {
 	if v, ok := m["cache_debug"]; ok && v != "" {
 		l.CacheDebug = v
 	}
+	if v, ok := m["guardrail_debug"]; ok && v != "" {
+		l.GuardrailDebug = v
+	}
 	if v, ok := m["token_usage"]; ok && v != "" {
 		l.TokenUsage = v
 	}
@@ -261,12 +387,110 @@ func MergePayloadFromJSON(l *Log, data []byte) error {
 	if v, ok := m["routing_engine_logs"]; ok && v != "" {
 		l.RoutingEngineLogs = v
 	}
-	return l.DeserializeFields()
+	// Metadata is intentionally NOT restored from the snapshot: the copy
+	// written there (see ExtractPayload) is for external object consumers
+	// only, and the DB row stays authoritative.
+	if err := l.DeserializeFields(); err != nil {
+		return err
+	}
+	// Rebuild content summary from freshly deserialized Parsed fields so it
+	// reflects the correct data from object storage, not a potentially
+	// corrupted DB value (e.g. from client/server encoding mismatch).
+	l.ContentSummary = l.BuildContentSummary()
+	return nil
 }
 
-// MarshalPayload serializes the payload map (from ExtractPayload) to JSON.
+// ExtractPayloadFiltered is like ExtractPayload but omits fields present in
+// the excluded set. An empty/nil excluded map is equivalent to ExtractPayload.
+func ExtractPayloadFiltered(l *Log, excluded map[string]struct{}) map[string]string {
+	if len(excluded) == 0 {
+		return ExtractPayload(l)
+	}
+	m := ExtractPayload(l)
+	for f := range excluded {
+		delete(m, f)
+	}
+	return m
+}
+
+// ClearPayloadFiltered zeros only the payload fields that are not present in
+// the excluded set (i.e. the fields that will be sent to object storage).
+// Fields in the excluded set stay in the DB and are left untouched.
+// An empty/nil excluded map is equivalent to ClearPayload.
+func ClearPayloadFiltered(l *Log, excluded map[string]struct{}) {
+	if len(excluded) == 0 {
+		ClearPayload(l)
+		return
+	}
+	for _, f := range payloadFields {
+		if _, skip := excluded[f]; !skip {
+			clearPayloadField(l, f)
+		}
+	}
+}
+
 func MarshalPayload(payload map[string]string) ([]byte, error) {
 	return sonic.Marshal(payload)
+}
+
+// MarshalMCPToolLogPayload serializes a full MCP tool log for object storage.
+// The object-store copy is intentionally complete; the DB row is only a
+// lightweight index plus a short input preview.
+func MarshalMCPToolLogPayload(l *MCPToolLog) ([]byte, error) {
+	payload := *l
+	if err := payload.SerializeFields(); err != nil {
+		return nil, err
+	}
+	_ = payload.DeserializeFields()
+	return sonic.Marshal(&payload)
+}
+
+// MergeMCPToolLogPayloadFromJSON replaces an MCP tool log with the full object
+// storage copy while preserving DB-local hydration state.
+func MergeMCPToolLogPayloadFromJSON(l *MCPToolLog, data []byte) error {
+	hasObject := l.HasObject
+	virtualKey := l.VirtualKey
+	redactionMapping := l.RedactionMapping
+
+	var payload MCPToolLog
+	if err := sonic.Unmarshal(data, &payload); err != nil {
+		return fmt.Errorf("logstore: unmarshal MCP tool log payload: %w", err)
+	}
+	if err := payload.SerializeFields(); err != nil {
+		return err
+	}
+	*l = payload
+	l.HasObject = hasObject
+	l.VirtualKey = virtualKey
+	l.RedactionMapping = redactionMapping
+	return nil
+}
+
+// PrepareMCPToolDBEntry converts an MCP tool log to the lightweight DB form
+// used by hybrid storage. It preserves indexed/display fields and metadata,
+// keeps only a 200-character JSON-string argument preview, and clears result
+// and error payloads.
+func PrepareMCPToolDBEntry(l *MCPToolLog) {
+	preview := buildMCPToolInputPreview(l)
+	l.ArgumentsParsed = preview
+	l.Arguments = ""
+	l.Result = ""
+	l.ErrorDetails = ""
+	l.ResultParsed = nil
+	l.ErrorDetailsParsed = nil
+	_ = l.SerializeFields()
+}
+
+func buildMCPToolInputPreview(l *MCPToolLog) string {
+	if l.ArgumentsParsed != nil {
+		if data, err := sonic.Marshal(l.ArgumentsParsed); err == nil {
+			return truncateRunes(string(data), maxMCPToolInputPreviewRunes)
+		}
+	}
+	if l.Arguments != "" {
+		return truncateRunes(l.Arguments, maxMCPToolInputPreviewRunes)
+	}
+	return ""
 }
 
 // BuildInputContentSummary extracts the last user message text from input fields.
@@ -309,6 +533,11 @@ func (l *Log) BuildInputContentSummary() string {
 	// Video generation input prompt
 	if l.VideoGenerationInputParsed != nil && l.VideoGenerationInputParsed.Prompt != "" {
 		return l.VideoGenerationInputParsed.Prompt
+	}
+
+	// Video edit input prompt
+	if l.VideoEditInputParsed != nil && l.VideoEditInputParsed.Prompt != "" {
+		return l.VideoEditInputParsed.Prompt
 	}
 
 	return ""
@@ -356,12 +585,106 @@ func extractResponsesMessageText(msg *schemas.ResponsesMessage) string {
 	return ""
 }
 
+// attachmentStrippedPlaceholder replaces attachment payloads (base64 data,
+// image/file URLs, audio data) in the last-user-message preview kept in the
+// DB row. The untouched original always lives in object storage.
+const attachmentStrippedPlaceholder = "[attachment stripped]"
+
+// stripChatMessageAttachments returns a copy of msg with attachment payloads
+// replaced by attachmentStrippedPlaceholder so the DB preview stays
+// lightweight. Copy-on-write: msg, its blocks slice, and nested structs are
+// shared with the caller's entry and are never mutated.
+func stripChatMessageAttachments(msg *schemas.ChatMessage) schemas.ChatMessage {
+	out := *msg
+	if msg.Content == nil || len(msg.Content.ContentBlocks) == 0 {
+		return out
+	}
+	blocks := make([]schemas.ChatContentBlock, len(msg.Content.ContentBlocks))
+	copy(blocks, msg.Content.ContentBlocks)
+	for i := range blocks {
+		if img := blocks[i].ImageURLStruct; img != nil && img.URL != "" {
+			imgCopy := *img
+			imgCopy.URL = attachmentStrippedPlaceholder
+			blocks[i].ImageURLStruct = &imgCopy
+		}
+		if audio := blocks[i].InputAudio; audio != nil && audio.Data != "" {
+			audioCopy := *audio
+			audioCopy.Data = attachmentStrippedPlaceholder
+			blocks[i].InputAudio = &audioCopy
+		}
+		if file := blocks[i].File; file != nil && (file.FileData != nil || file.FileURL != nil) {
+			fileCopy := *file
+			if fileCopy.FileData != nil {
+				fileCopy.FileData = schemas.Ptr(attachmentStrippedPlaceholder)
+			}
+			if fileCopy.FileURL != nil {
+				fileCopy.FileURL = schemas.Ptr(attachmentStrippedPlaceholder)
+			}
+			blocks[i].File = &fileCopy
+		}
+	}
+	content := *msg.Content
+	content.ContentBlocks = blocks
+	out.Content = &content
+	return out
+}
+
+// stripResponsesMessageAttachments mirrors stripChatMessageAttachments for
+// the Responses API message shape. Copy-on-write for the same reason.
+func stripResponsesMessageAttachments(msg *schemas.ResponsesMessage) schemas.ResponsesMessage {
+	out := *msg
+	if msg.Content == nil || len(msg.Content.ContentBlocks) == 0 {
+		return out
+	}
+	blocks := make([]schemas.ResponsesMessageContentBlock, len(msg.Content.ContentBlocks))
+	copy(blocks, msg.Content.ContentBlocks)
+	for i := range blocks {
+		if img := blocks[i].ResponsesInputMessageContentBlockImage; img != nil && img.ImageURL != nil && *img.ImageURL != "" {
+			imgCopy := *img
+			imgCopy.ImageURL = schemas.Ptr(attachmentStrippedPlaceholder)
+			blocks[i].ResponsesInputMessageContentBlockImage = &imgCopy
+		}
+		if file := blocks[i].ResponsesInputMessageContentBlockFile; file != nil && (file.FileData != nil || file.FileURL != nil) {
+			fileCopy := *file
+			if fileCopy.FileData != nil {
+				fileCopy.FileData = schemas.Ptr(attachmentStrippedPlaceholder)
+			}
+			if fileCopy.FileURL != nil {
+				fileCopy.FileURL = schemas.Ptr(attachmentStrippedPlaceholder)
+			}
+			blocks[i].ResponsesInputMessageContentBlockFile = &fileCopy
+		}
+		if audio := blocks[i].Audio; audio != nil && audio.Data != "" {
+			audioCopy := *audio
+			audioCopy.Data = attachmentStrippedPlaceholder
+			blocks[i].Audio = &audioCopy
+		}
+	}
+	content := *msg.Content
+	content.ContentBlocks = blocks
+	out.Content = &content
+	return out
+}
+
 // findLastUserMessageIndex returns the index of the last ChatMessage with
 // role "user", or -1 if none exists. Used by both BuildInputContentSummary
 // and prepareDBEntry to avoid scanning the slice twice.
 func findLastUserMessageIndex(msgs []schemas.ChatMessage) int {
 	for i := len(msgs) - 1; i >= 0; i-- {
 		if msgs[i].Role == schemas.ChatMessageRoleUser {
+			return i
+		}
+	}
+	return -1
+}
+
+// findLastUserResponsesMessageIndex returns the index of the last
+// ResponsesMessage with role "user", or -1 if none exists. Mirrors
+// findLastUserMessageIndex for the Responses API input history so prepareDBEntry
+// can preserve a last-user-message preview when payloads are offloaded.
+func findLastUserResponsesMessageIndex(msgs []schemas.ResponsesMessage) int {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role != nil && *msgs[i].Role == schemas.ResponsesInputMessageRoleUser {
 			return i
 		}
 	}
@@ -407,10 +730,44 @@ func BuildTags(l *Log) map[string]string {
 	return tags
 }
 
+// BuildMCPToolTags creates the object tag map from an MCP tool log's index
+// fields. S3 allows max 10 tags per object.
+func BuildMCPToolTags(l *MCPToolLog) map[string]string {
+	tags := make(map[string]string, 6)
+	if l.ToolName != "" {
+		tags["tool_name"] = truncateTag(l.ToolName, 256)
+	}
+	if l.ServerLabel != "" {
+		tags["server_label"] = truncateTag(l.ServerLabel, 256)
+	}
+	if l.Status != "" {
+		tags["status"] = l.Status
+	}
+	if l.VirtualKeyID != nil && *l.VirtualKeyID != "" {
+		tags["virtual_key_id"] = truncateTag(*l.VirtualKeyID, 256)
+	}
+	tags["has_error"] = "false"
+	if l.Status == "error" {
+		tags["has_error"] = "true"
+	}
+	tags["date"] = l.Timestamp.UTC().Format("2006-01-02")
+	return tags
+}
+
 // ObjectKey constructs the S3 object key for a log entry.
 func ObjectKey(prefix string, timestamp time.Time, logID string) string {
 	ts := timestamp.UTC()
 	return fmt.Sprintf("%s/logs/%04d/%02d/%02d/%02d/%s.json.gz",
+		prefix,
+		ts.Year(), ts.Month(), ts.Day(), ts.Hour(),
+		logID,
+	)
+}
+
+// MCPToolObjectKey constructs the S3 object key for an MCP tool log entry.
+func MCPToolObjectKey(prefix string, timestamp time.Time, logID string) string {
+	ts := timestamp.UTC()
+	return fmt.Sprintf("%s/mcp-logs/%04d/%02d/%02d/%02d/%s.json.gz",
 		prefix,
 		ts.Year(), ts.Month(), ts.Day(), ts.Hour(),
 		logID,
@@ -447,10 +804,12 @@ func fieldsNeedHydration(fields []string) bool {
 	return false
 }
 
-// ensureHydrationFields appends id, timestamp, and has_object to the
-// projection if not already present, so hydrateLog can function correctly.
+// ensureHydrationFields appends id, timestamp, has_object, and content_hidden
+// to the projection if not already present, so hydrateLog can function
+// correctly. content_hidden must always be selected: a projection that omits
+// it would zero-value the flag and hydrate a hidden log.
 func ensureHydrationFields(fields []string) []string {
-	required := [3]string{"id", "timestamp", "has_object"}
+	required := [4]string{"id", "timestamp", "has_object", "content_hidden"}
 	have := make(map[string]struct{}, len(fields))
 	for _, f := range fields {
 		have[f] = struct{}{}
@@ -504,6 +863,12 @@ func clearPayloadField(l *Log, name string) {
 	case "rerank_output":
 		l.RerankOutput = ""
 		l.RerankOutputParsed = nil
+	case "ocr_input":
+		l.OCRInput = ""
+		l.OCRInputParsed = nil
+	case "ocr_output":
+		l.OCROutput = ""
+		l.OCROutputParsed = nil
 	case "params":
 		l.Params = ""
 		l.ParamsParsed = nil
@@ -531,6 +896,9 @@ func clearPayloadField(l *Log, name string) {
 	case "video_generation_input":
 		l.VideoGenerationInput = ""
 		l.VideoGenerationInputParsed = nil
+	case "video_edit_input":
+		l.VideoEditInput = ""
+		l.VideoEditInputParsed = nil
 	case "speech_output":
 		l.SpeechOutput = ""
 		l.SpeechOutputParsed = nil
@@ -561,6 +929,9 @@ func clearPayloadField(l *Log, name string) {
 	case "cache_debug":
 		l.CacheDebug = ""
 		l.CacheDebugParsed = nil
+	case "guardrail_debug":
+		l.GuardrailDebug = ""
+		l.GuardrailDebugParsed = nil
 	case "token_usage":
 		l.TokenUsage = ""
 		l.TokenUsageParsed = nil
@@ -595,4 +966,17 @@ func truncateTag(s string, maxLen int) string {
 		byteLen += rl
 	}
 	return s[:byteLen]
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	for i := range s {
+		if maxRunes == 0 {
+			return s[:i]
+		}
+		maxRunes--
+	}
+	return s
 }

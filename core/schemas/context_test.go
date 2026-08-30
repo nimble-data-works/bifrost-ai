@@ -7,6 +7,52 @@ import (
 	"time"
 )
 
+type traceAttributeTestTracer struct {
+	NoOpTracer
+	gotTraceID string
+	gotSpanID  *string
+	gotHandle  SpanHandle
+	gotKey     string
+	gotValue   any
+}
+
+func (t *traceAttributeTestTracer) GetSpanHandleByID(traceID string, spanID *string) SpanHandle {
+	t.gotTraceID = traceID
+	t.gotSpanID = spanID
+	t.gotHandle = struct{}{}
+	return t.gotHandle
+}
+
+func (t *traceAttributeTestTracer) SetAttribute(handle SpanHandle, key string, value any) {
+	if handle != t.gotHandle {
+		return
+	}
+	t.gotKey = key
+	t.gotValue = value
+}
+
+func TestBifrostContext_SetTraceAttribute_UsesRootSpanHandle(t *testing.T) {
+	tracer := &traceAttributeTestTracer{}
+	ctx := NewBifrostContext(context.Background(), NoDeadline)
+	ctx.SetValue(BifrostContextKeyTracer, tracer)
+	ctx.SetValue(BifrostContextKeyTraceID, "trace-123")
+
+	ctx.SetTraceAttribute("custom.root_attr", "root-value")
+
+	if tracer.gotTraceID != "trace-123" {
+		t.Fatalf("trace ID = %q, want trace-123", tracer.gotTraceID)
+	}
+	if tracer.gotSpanID != nil {
+		t.Fatalf("span ID = %v, want nil for root span lookup", tracer.gotSpanID)
+	}
+	if tracer.gotKey != "custom.root_attr" {
+		t.Fatalf("attribute key = %q, want custom.root_attr", tracer.gotKey)
+	}
+	if tracer.gotValue != "root-value" {
+		t.Fatalf("attribute value = %v, want root-value", tracer.gotValue)
+	}
+}
+
 func TestNewBifrostContext_NoGoroutineLeakWithBackgroundAndNoDeadline(t *testing.T) {
 	// Get baseline goroutine count
 	runtime.GC()
@@ -328,4 +374,146 @@ func TestPluginLog_PoolReuse(t *testing.T) {
 	if len(logs) != 100 {
 		t.Errorf("expected 100 logs from pool reuse, got %d", len(logs))
 	}
+}
+
+// TestRoot_UnwrapsChainedValueDelegates verifies Root() walks the entire
+// delegate chain. A naive single-step unwrap would return an intermediate
+// pooled scope, which loses the async-safety guarantee as soon as that
+// intermediate scope is recycled.
+func TestRoot_UnwrapsChainedValueDelegates(t *testing.T) {
+	root := NewBifrostContext(context.Background(), NoDeadline)
+
+	a := "outer"
+	b := "inner"
+	outer := root.WithPluginScope(&a)
+	// Manually build a second scoped context whose delegate is the first
+	// scoped context — simulates a plugin that derives its own scope from
+	// an already-scoped ctx.
+	inner := &BifrostContext{
+		parent:        outer.parent,
+		done:          outer.done,
+		pluginScope:   &b,
+		valueDelegate: outer,
+	}
+
+	got := inner.Root()
+	if got != root {
+		t.Fatalf("Root() did not walk the chain to the request root: got %p, want %p", got, root)
+	}
+	if got.valueDelegate != nil {
+		t.Fatalf("Root() returned a context with a non-nil valueDelegate: %+v", got)
+	}
+
+	// Sanity: Root() on a non-scoped context returns itself.
+	if root.Root() != root {
+		t.Fatal("Root() on a non-scoped context should return the receiver")
+	}
+}
+
+// TestNewBifrostContext_DerivedFromReleasedScope_NoPanic locks in the
+// deterministic half of the scoped-parent-release bug: a derived BifrostContext
+// must not deref a pool-released scoped ancestor when its accessors are called.
+//
+// Pre-fix shape (see plugins/semanticcache/utils.go:71):
+//
+//	root := NewBifrostContext(...)
+//	scope := root.WithPluginScope(...)
+//	derived := NewBifrostContext(scope, NoDeadline)   // derived.parent = scope
+//	scope.ReleasePluginScope()                        // scope.parent = nil, valueDelegate = nil
+//	derived.Deadline()                                 // → scope.Deadline() → nil deref panic
+//
+// The fix unwraps scoped parents to their valueDelegate (root) at construction
+// time, so derived.parent is root and the release of scope cannot affect it.
+func TestNewBifrostContext_DerivedFromReleasedScope_NoPanic(t *testing.T) {
+	root := NewBifrostContext(context.Background(), NoDeadline)
+	pluginName := "release-race"
+	scope := root.WithPluginScope(&pluginName)
+
+	derived := NewBifrostContext(scope, NoDeadline)
+
+	// Release the scope while a derived child is still alive — same shape as
+	// core/bifrost.go's plugin pipeline releasing pluginCtx after PreLLMHook
+	// returns, while plugins/semanticcache holds the embeddingCtx child.
+	scope.ReleasePluginScope()
+
+	// All three accessors used to crash via the parent chain. After the unwrap
+	// fix, derived.parent is the (still-live) root.
+	_, _ = derived.Deadline()
+	_ = derived.Err()
+	_ = derived.Done()
+}
+
+// TestNewBifrostContext_WatchdogRaceWithReleasedScope is the stress companion
+// to the deterministic test above. Run with `go test -race` to surface the
+// data race between watchCancellation reading bc.parent (context.go:202) and
+// ReleasePluginScope writing bc.parent = nil (context.go:432).
+//
+// With the unwrap fix, watchCancellation observes root (long-lived) instead of
+// the pool-released scope, so the race window does not exist.
+func TestNewBifrostContext_WatchdogRaceWithReleasedScope(t *testing.T) {
+	root := NewBifrostContext(context.Background(), NoDeadline)
+	pluginName := "watchdog-race"
+
+	const iterations = 200
+	derivedCtxs := make([]*BifrostContext, 0, iterations)
+	for i := 0; i < iterations; i++ {
+		scope := root.WithPluginScope(&pluginName)
+		// Spawning watchCancellation: parent (scope) has a non-nil Done()
+		// channel, so NewBifrostContext schedules the goroutine.
+		derivedCtxs = append(derivedCtxs, NewBifrostContext(scope, NoDeadline))
+		scope.ReleasePluginScope()
+	}
+
+	// Yield so any late-scheduled watchdog goroutines run their Deadline()
+	// observation after the surrounding scope was released. Under -race, any
+	// remaining racy read of a pool-reset field would be flagged here.
+	runtime.Gosched()
+	time.Sleep(50 * time.Millisecond)
+
+	// Touch each derived context to keep it live across the sleep — without
+	// this, the compiler/GC could optimize them away before the race window
+	// has a chance to manifest.
+	for _, c := range derivedCtxs {
+		_, _ = c.Deadline()
+	}
+}
+
+// TestReservedKey_SkipProviderCheckIsProtected pins BifrostContextKeySkipProviderCheck
+// as reserved. Governance uses it to bypass virtual-key provider allowlists, so a
+// restricted (plugin) write must not be able to flip it. It regressed out of
+// reservedKeys during the slice->map refactor.
+func TestReservedKey_SkipProviderCheckIsProtected(t *testing.T) {
+	if !isReservedKey(BifrostContextKeySkipProviderCheck) {
+		t.Fatal("BifrostContextKeySkipProviderCheck must be a reserved key")
+	}
+
+	ctx := NewBifrostContext(context.Background(), NoDeadline)
+	defer ctx.Cancel()
+
+	// Trusted write before the guard is armed.
+	ctx.SetValue(BifrostContextKeySkipProviderCheck, true)
+	ctx.BlockRestrictedWrites()
+
+	// A restricted write must be silently dropped, leaving the flag untouched.
+	ctx.SetValue(BifrostContextKeySkipProviderCheck, false)
+	if v := ctx.Value(BifrostContextKeySkipProviderCheck); v != true {
+		t.Fatalf("reserved key overwritten under BlockRestrictedWrites: got %v, want true", v)
+	}
+}
+
+// TestReservedKey_NonComparableKeyDoesNotPanic guards the reserved-write path against
+// non-comparable keys. isReservedKey indexes reservedKeys, which panics on a slice/map/
+// func key unless the type is asserted first, and ClearValue reaches that guard even
+// when userValues is nil.
+func TestReservedKey_NonComparableKeyDoesNotPanic(t *testing.T) {
+	if isReservedKey([]string{"not", "comparable"}) {
+		t.Fatal("a non-comparable key must never be reported reserved")
+	}
+
+	ctx := NewBifrostContext(context.Background(), NoDeadline)
+	defer ctx.Cancel()
+	ctx.BlockRestrictedWrites()
+
+	// userValues is still nil here; the guard must not panic before that check.
+	ctx.ClearValue([]string{"slice", "key"})
 }

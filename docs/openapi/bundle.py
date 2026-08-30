@@ -10,7 +10,7 @@ The bundler uses openapi.yaml#/components/* as a registry. All $refs that
 resolve to a registered component are replaced with #/components/{type}/{Name}
 pointers. Only genuinely unregistered sub-schemas are inlined.
 
-This is fully generic — adding new component types (securitySchemes, headers,
+This is fully generic - adding new component types (securitySchemes, headers,
 requestBodies, links, callbacks, etc.) to openapi.yaml requires no changes here.
 
 Usage:
@@ -53,7 +53,7 @@ class OpenAPIBundler:
       Phase 4 - Assemble output: emit the full bundled spec.
 
     Adding a new component type (e.g. securitySchemes, headers, requestBodies)
-    only requires registering it in openapi.yaml components section — no changes
+    only requires registering it in openapi.yaml components section - no changes
     needed in this file.
 
     Circular reference handling:
@@ -160,7 +160,7 @@ class OpenAPIBundler:
             if "$ref" in obj:
                 ref = obj["$ref"]
 
-                # Already an internal component ref — keep it as-is
+                # Already an internal component ref - keep it as-is
                 if ref.startswith("#/components/"):
                     if len(obj) > 1:
                         result = {"$ref": ref}
@@ -183,7 +183,7 @@ class OpenAPIBundler:
                                 result[k] = self._resolve_value(v, current_file)
                     return result
 
-                # Detect circular reference — the target is currently being resolved
+                # Detect circular reference - the target is currently being resolved
                 # and is NOT in the registry (so the registry can't break the cycle).
                 #
                 # This happens when a schema file has an internal self-ref (e.g.
@@ -254,7 +254,7 @@ class OpenAPIBundler:
         resolve_key = (str(abs_file), frag_key)
 
         if resolve_key in self.resolving:
-            return  # Circular — the registry will emit a component ref to break the cycle
+            return  # Circular - the registry will emit a component ref to break the cycle
 
         self.resolving.add(resolve_key)
         try:
@@ -305,12 +305,14 @@ class OpenAPIBundler:
             elif key == "components":
                 output["components"] = self.resolved_components
             else:
-                # info, servers, tags, security, etc. — resolve defensively
+                # info, servers, tags, security, etc. - resolve defensively
                 output[key] = (
                     self._resolve_value(copy.deepcopy(value), entry_path)
                     if isinstance(value, (dict, list))
                     else value
                 )
+
+        annotate_deprecated_operations(output)
 
         return output
 
@@ -332,6 +334,73 @@ class OpenAPIBundler:
             else:
                 resolved[path_name] = self._resolve_value(path_ref, entry_path)
         return resolved
+
+
+# -----------------------------------------------------------------------------
+# Deprecation annotations
+# -----------------------------------------------------------------------------
+
+HTTP_METHODS = ("get", "post", "put", "patch", "delete", "options", "head", "trace")
+
+REMOVAL_PHRASES = {
+    "following-major-release": "the following major release",
+}
+
+DEPRECATION_TAG = "Removing soon"
+DEPRECATED_SUMMARY_SUFFIX = " (deprecated path)"
+
+
+def annotate_deprecated_operations(spec: Dict[str, Any]) -> int:
+    """
+    Mark every operation carrying `x-bifrost-successor` as deprecating soon.
+
+    Legacy aliases $ref their successor operation, so they inherit its summary
+    verbatim. Mintlify derives a page route from tag + summary, meaning an alias
+    and its successor would collide on the same route. Suffixing the summary both
+    disambiguates the route and labels the endpoint in the navigation.
+
+    Runs on the bundled output so the annotations stay in sync with the
+    successor operations the aliases are defined against.
+    """
+    annotated = 0
+    for path_item in spec.get("paths", {}).values():
+        if not isinstance(path_item, dict):
+            continue
+        for method in HTTP_METHODS:
+            operation = path_item.get(method)
+            if not isinstance(operation, dict):
+                continue
+            successor = operation.get("x-bifrost-successor")
+            if not successor:
+                continue
+
+            operation["deprecated"] = True
+
+            summary = str(operation.get("summary") or "")
+            if not summary.endswith(DEPRECATED_SUMMARY_SUFFIX):
+                operation["summary"] = summary + DEPRECATED_SUMMARY_SUFFIX
+
+            removal = REMOVAL_PHRASES.get(
+                str(operation.get("x-bifrost-removal") or ""), "a future major release"
+            )
+            notice = (
+                "<Warning>\n"
+                f"  This path is deprecated and will be removed in {removal}.\n"
+                f"  Use `{successor}` instead.\n"
+                "</Warning>\n"
+            )
+
+            # x-mint is inherited from the successor - copy before mutating so the
+            # successor's own metadata is left untouched.
+            x_mint = copy.deepcopy(operation.get("x-mint") or {})
+            metadata = dict(x_mint.get("metadata") or {})
+            metadata["tag"] = DEPRECATION_TAG
+            x_mint["metadata"] = metadata
+            x_mint["content"] = notice + str(x_mint.get("content") or "")
+            operation["x-mint"] = x_mint
+
+            annotated += 1
+    return annotated
 
 
 # -----------------------------------------------------------------------------

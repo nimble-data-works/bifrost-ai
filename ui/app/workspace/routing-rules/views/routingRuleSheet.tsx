@@ -3,37 +3,25 @@
  * Create/Edit form for routing rules
  */
 
-"use client";
-
+import { CustomerSelector } from "@/components/entitySelectors/customerSelector";
+import { TeamSelector } from "@/components/entitySelectors/teamSelector";
+import { VirtualKeySelector } from "@/components/entitySelectors/virtualKeySelector";
 import { Button } from "@/components/ui/button";
+import { ComboboxSelect } from "@/components/ui/combobox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ModelMultiselect } from "@/components/ui/modelMultiselect";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
-import {
-	Sheet,
-	SheetContent,
-	SheetDescription,
-	SheetHeader,
-	SheetTitle,
-} from "@/components/ui/sheet";
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { ProviderIconType, RenderProviderIcon } from "@/lib/constants/icons";
 import { getProviderLabel } from "@/lib/constants/logs";
+import { getUserPicker } from "@/lib/registries/userPicker";
 import { getErrorMessage } from "@/lib/store";
-import {
-	useGetCustomersQuery,
-	useGetTeamsQuery,
-	useGetVirtualKeysQuery,
-} from "@/lib/store/apis/governanceApi";
 import { useGetAllKeysQuery, useGetProvidersQuery } from "@/lib/store/apis/providersApi";
-import {
-	useCreateRoutingRuleMutation,
-	useGetRoutingRulesQuery,
-	useUpdateRoutingRuleMutation,
-} from "@/lib/store/apis/routingRulesApi";
+import { useCreateRoutingRuleMutation, useGetRoutingRulesQuery, useUpdateRoutingRuleMutation } from "@/lib/store/apis/routingRulesApi";
 import {
 	DEFAULT_ROUTING_RULE_FORM_DATA,
 	DEFAULT_ROUTING_TARGET,
@@ -42,15 +30,16 @@ import {
 	RoutingRuleFormData,
 	RoutingTargetFormData,
 } from "@/lib/types/routingRules";
-import {
-	validateRateLimitAndBudgetRules,
-	validateRoutingRules
-} from "@/lib/utils/celConverterRouting";
-import { Plus, Save, Trash2, X } from "lucide-react";
+import { validateRateLimitAndBudgetRules, validateRoutingRules } from "@/lib/utils/celConverterRouting";
+import { isValidRuleGroupType, normalizeRoutingRuleGroupQuery } from "@/lib/utils/routingRuleGroupQuery";
+import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
+import { Plus, Trash2, X } from "lucide-react";
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { useForm } from "react-hook-form";
 import { RuleGroupType } from "react-querybuilder";
 import { toast } from "sonner";
+// Side-effect import: registers the enterprise user picker (no-op in OSS builds).
+import "@enterprise/lib/registrations/userPicker";
 
 interface RoutingRuleDialogProps {
 	open: boolean;
@@ -63,6 +52,24 @@ const defaultQuery: RuleGroupType = {
 	combinator: "and",
 	rules: [],
 };
+
+type ConditionMode = "builder" | "cel";
+
+/**
+ * Decides which conditions editor a rule opens in. Rules authored outside the visual
+ * builder (e.g. via the API) have a CEL expression but no usable `query`; those open in
+ * CEL mode so the expression stays visible and editable instead of being silently cleared.
+ */
+function initialConditionMode(rule?: RoutingRule | null): ConditionMode {
+	if (!rule) {
+		return "builder";
+	}
+	const hasQuery = isValidRuleGroupType(rule.query) && (rule.query.rules?.length ?? 0) > 0;
+	if (hasQuery) {
+		return "builder";
+	}
+	return rule.cel_expression?.trim() ? "cel" : "builder";
+}
 
 // Lazy-load CEL builder (heavy dependency tree).
 const CELRuleBuilderLazy = lazy(() =>
@@ -81,16 +88,16 @@ export function RoutingRuleSheet({ open, onOpenChange, editingRule, onSuccess }:
 	const rules = rulesData?.rules || [];
 	const { data: providersData = [] } = useGetProvidersQuery();
 	const { data: allKeysData = [] } = useGetAllKeysQuery();
-	const { data: vksData = { virtual_keys: [] } } = useGetVirtualKeysQuery();
-	const { data: teamsData = { teams: [], count: 0, total_count: 0, limit: 0, offset: 0 } } = useGetTeamsQuery();
-	const { data: customersData = { customers: [] } } = useGetCustomersQuery();
 	const [createRoutingRule, { isLoading: isCreating }] = useCreateRoutingRuleMutation();
 	const [updateRoutingRule, { isLoading: isUpdating }] = useUpdateRoutingRuleMutation();
 
 	// State for targets and query (managed outside react-hook-form for complex nested structures)
 	const [targets, setTargets] = useState<RoutingTargetFormData[]>([{ ...DEFAULT_ROUTING_TARGET }]);
 	const [query, setQuery] = useState<RuleGroupType>(defaultQuery);
+	const [conditionMode, setConditionMode] = useState<ConditionMode>("builder");
 	const [builderKey, setBuilderKey] = useState(0);
+	// Server-side CEL compile error, surfaced inline under the CEL editor instead of a toast.
+	const [celError, setCelError] = useState<string | null>(null);
 
 	const {
 		register,
@@ -105,10 +112,17 @@ export function RoutingRuleSheet({ open, onOpenChange, editingRule, onSuccess }:
 
 	const isEditing = !!editingRule;
 	const isLoading = isCreating || isUpdating;
+	const canCreate = useRbac(RbacResource.RoutingRules, RbacOperation.Create);
+	const canUpdate = useRbac(RbacResource.RoutingRules, RbacOperation.Update);
+	const hasRequiredAccess = isEditing ? canUpdate : canCreate;
 	const enabled = watch("enabled");
 	const chainRule = watch("chain_rule");
 	const scope = watch("scope");
 	const scopeId = watch("scope_id");
+
+	// Registered by the downstream build at module load; undefined in builds
+	// without a user directory, which hides the "User" scope option.
+	const UserPicker = getUserPicker();
 	const fallbacks = watch("fallbacks");
 
 	// Get available providers from configured providers, plus any provider already
@@ -122,6 +136,11 @@ export function RoutingRuleSheet({ open, onOpenChange, editingRule, onSuccess }:
 			...rules.flatMap((r) => (r.fallbacks ?? []).map((f) => f.split("/")[0]?.trim()).filter(Boolean)),
 		]),
 	);
+	const providerOptions = availableProviders.map((prov) => ({
+		label: getProviderLabel(prov),
+		value: prov,
+		icon: <RenderProviderIcon provider={prov as ProviderIconType} size="sm" className="h-4 w-4" />,
+	}));
 
 	// Initialize form data when editing rule changes
 	useEffect(() => {
@@ -149,18 +168,18 @@ export function RoutingRuleSheet({ open, onOpenChange, editingRule, onSuccess }:
 			} else {
 				setTargets([{ ...DEFAULT_ROUTING_TARGET }]);
 			}
-			// Restore the query object if it exists, otherwise use default
-			if (editingRule.query) {
-				setQuery(editingRule.query);
-			} else {
-				setQuery(defaultQuery);
-			}
+			// Only react-querybuilder-shaped queries are valid; config may store other JSON under `query`.
+			setQuery(normalizeRoutingRuleGroupQuery(editingRule.query));
+			setConditionMode(initialConditionMode(editingRule));
 			setBuilderKey((prev) => prev + 1);
+			setCelError(null);
 		} else {
 			reset();
 			setTargets([{ ...DEFAULT_ROUTING_TARGET }]);
 			setQuery(defaultQuery);
+			setConditionMode("builder");
 			setBuilderKey((prev) => prev + 1);
+			setCelError(null);
 		}
 	}, [editingRule, open, setValue, reset]);
 
@@ -168,9 +187,16 @@ export function RoutingRuleSheet({ open, onOpenChange, editingRule, onSuccess }:
 		(expression: string, newQuery: RuleGroupType) => {
 			setValue("cel_expression", expression);
 			setQuery(newQuery);
+			// Editing the expression clears a stale server-side CEL error.
+			setCelError(null);
 		},
 		[setValue],
 	);
+
+	const handleModeChange = useCallback((mode: ConditionMode) => {
+		setConditionMode(mode);
+		setCelError(null);
+	}, []);
 
 	const addTarget = () => {
 		const remaining = 1 - targets.reduce((sum, t) => sum + (t.weight || 0), 0);
@@ -188,9 +214,13 @@ export function RoutingRuleSheet({ open, onOpenChange, editingRule, onSuccess }:
 	const totalWeight = targets.reduce((sum, t) => sum + (t.weight || 0), 0);
 
 	const onSubmit = (data: RoutingRuleFormData) => {
+		setCelError(null);
+
 		// Validate scope_id is required when scope is not global
 		if (data.scope !== "global" && !data.scope_id?.trim()) {
-			toast.error(`${data.scope === "team" ? "Team" : data.scope === "customer" ? "Customer" : "Virtual Key"} is required`);
+			toast.error(
+				`${data.scope === "team" ? "Team" : data.scope === "customer" ? "Customer" : data.scope === "user" ? "User" : "Virtual Key"} is required`,
+			);
 			return;
 		}
 
@@ -210,18 +240,22 @@ export function RoutingRuleSheet({ open, onOpenChange, editingRule, onSuccess }:
 			return;
 		}
 
-		// Validate regex patterns in routing rules
-		const regexErrors = validateRoutingRules(query);
-		if (regexErrors.length > 0) {
-			toast.error(`Invalid regex pattern:\n${regexErrors.join("\n")}`);
-			return;
-		}
+		// Builder-only validation: these inspect the visual query, which does not exist in
+		// raw-CEL mode. In CEL mode the expression is validated server-side on save instead.
+		if (conditionMode === "builder") {
+			// Validate regex patterns in routing rules
+			const regexErrors = validateRoutingRules(query);
+			if (regexErrors.length > 0) {
+				toast.error(`Invalid regex pattern:\n${regexErrors.join("\n")}`);
+				return;
+			}
 
-		// Validate rate limit and budget rules
-		const rateLimitErrors = validateRateLimitAndBudgetRules(query);
-		if (rateLimitErrors.length > 0) {
-			toast.error(`Invalid rule configuration:\n${rateLimitErrors.join("\n")}`);
-			return;
+			// Validate rate limit and budget rules
+			const rateLimitErrors = validateRateLimitAndBudgetRules(query);
+			if (rateLimitErrors.length > 0) {
+				toast.error(`Invalid rule configuration:\n${rateLimitErrors.join("\n")}`);
+				return;
+			}
 		}
 
 		// Filter out incomplete fallbacks (empty provider)
@@ -263,12 +297,21 @@ export function RoutingRuleSheet({ open, onOpenChange, editingRule, onSuccess }:
 				reset();
 				setTargets([{ ...DEFAULT_ROUTING_TARGET }]);
 				setQuery(defaultQuery);
+				setConditionMode("builder");
 				setBuilderKey((prev) => prev + 1);
+				setCelError(null);
 				onOpenChange(false);
 				onSuccess?.();
 			})
 			.catch((error: any) => {
-				toast.error(getErrorMessage(error));
+				const message = getErrorMessage(error);
+				// A malformed CEL expression is a field-level problem — show it beneath the CEL
+				// editor rather than in a toast (which turns a syntax error into a jarring popup).
+				if (conditionMode === "cel" && /cel expression/i.test(message)) {
+					setCelError(message);
+					return;
+				}
+				toast.error(message);
 			});
 	};
 
@@ -276,345 +319,323 @@ export function RoutingRuleSheet({ open, onOpenChange, editingRule, onSuccess }:
 		reset();
 		setTargets([{ ...DEFAULT_ROUTING_TARGET }]);
 		setQuery(defaultQuery);
+		setConditionMode("builder");
 		setBuilderKey((prev) => prev + 1);
+		setCelError(null);
 		onOpenChange(false);
 	};
 
 	return (
 		<Sheet open={open} onOpenChange={onOpenChange}>
-			<SheetContent className="flex w-full min-w-1/2 flex-col gap-4 overflow-x-hidden p-8">
-				<SheetHeader className="flex flex-col items-start">
+			<SheetContent className="flex w-full min-w-1/2 flex-col gap-4 overflow-x-hidden p-0 pt-4">
+				<SheetHeader className="flex flex-col items-start px-4 py-4 md:px-8" headerClassName="mb-0 sticky -top-4 bg-card z-10">
 					<SheetTitle>{isEditing ? "Edit Routing Rule" : "Create New Routing Rule"}</SheetTitle>
 					<SheetDescription>
 						{isEditing ? "Update the routing rule configuration" : "Create a new CEL-based routing rule for intelligent request routing"}
 					</SheetDescription>
 				</SheetHeader>
 
-				<form onSubmit={handleSubmit(onSubmit)} className="space-y-6">
-					{/* Rule Name */}
-					<div className="space-y-3">
-						<Label htmlFor="name">
-							Rule Name <span className="text-red-500">*</span>
-						</Label>
-						<Input
-							id="name"
-							placeholder="e.g., Route GPT-4 to Azure"
-							{...register("name", { required: "Rule name is required", maxLength: 255 })}
-						/>
-						{errors.name && <p className="text-destructive text-sm">{errors.name.message}</p>}
-					</div>
-
-					{/* Description */}
-					<div className="space-y-3">
-						<Label htmlFor="description">Description</Label>
-						<Textarea id="description" placeholder="Describe what this rule does..." rows={2} {...register("description")} />
-					</div>
-
-					{/* Enabled Switch */}
-					<div className="flex items-center justify-between rounded-lg border p-4">
-						<div className="space-y-0.5">
-							<Label htmlFor="enabled">Enable Rule</Label>
-							<p className="text-muted-foreground text-sm">Rule will be active and applied to matching requests</p>
-						</div>
-						<Switch id="enabled" checked={enabled} onCheckedChange={(checked) => setValue("enabled", checked)} />
-					</div>
-
-					{/* Chain Rule Switch */}
-					<div className="flex items-center justify-between rounded-lg border p-4">
-						<div className="space-y-0.5">
-							<Label htmlFor="chain_rule">Chain Rule</Label>
-							<p className="text-muted-foreground text-sm">
-								After this rule matches, re-evaluate routing rules using the resolved provider/model as the new context. Useful for
-								composing rules — e.g. normalize a model alias first, then route based on the canonical name.
-							</p>
-						</div>
-						<Switch
-							id="chain_rule"
-							checked={chainRule}
-							onCheckedChange={(checked) => setValue("chain_rule", checked)}
-							data-testid="routing-rule-chain-rule-switch"
-						/>
-					</div>
-
-					{/* Scope and Priority - Side by Side */}
-					<div className="grid grid-cols-2 gap-4">
+				<form onSubmit={handleSubmit(onSubmit)} className="flex grow flex-col">
+					<div className="flex grow flex-col gap-6 px-4 pb-6 md:px-8">
+						{/* Rule Name */}
 						<div className="space-y-3">
-							<Label htmlFor="scope">Scope</Label>
-							<Select
-								value={scope}
-								onValueChange={(value) => {
-									setValue("scope", value as any);
-									// Clear scope_id when scope changes
-									setValue("scope_id", "");
-								}}
-							>
-								<SelectTrigger className="w-full">
-									<SelectValue placeholder="Select scope..." />
-								</SelectTrigger>
-								<SelectContent>
-									{ROUTING_RULE_SCOPES.map((scopeOption) => (
-										<SelectItem key={scopeOption.value} value={scopeOption.value}>
-											{scopeOption.label}
-										</SelectItem>
-									))}
-								</SelectContent>
-							</Select>
-						</div>
-
-						<div className="space-y-3">
-							<Label htmlFor="priority">
-								Priority <span className="text-red-500">*</span>
+							<Label htmlFor="name">
+								Rule Name <span className="text-red-500">*</span>
 							</Label>
 							<Input
-								id="priority"
-								type="number"
-								min={0}
-								max={1000}
-								{...register("priority", {
-									required: "Priority is required",
-									min: { value: 0, message: "Priority must be ≥ 0" },
-									max: { value: 1000, message: "Priority must be ≤ 1000" },
-									valueAsNumber: true,
-								})}
+								id="name"
+								placeholder="e.g., Route GPT-4 to Azure"
+								{...register("name", { required: "Rule name is required", maxLength: 255 })}
 							/>
-							<p className="text-muted-foreground text-xs">Lower numbers = higher priority (0 is highest)</p>
-							{errors.priority && <p className="text-destructive text-sm">{errors.priority.message}</p>}
+							{errors.name && <p className="text-destructive text-sm">{errors.name.message}</p>}
 						</div>
-					</div>
 
-					{scope !== "global" && (
-						<div className="space-y-2">
-							<Label htmlFor="scope_id">
-								{scope === "team" ? "Team" : scope === "customer" ? "Customer" : "Virtual Key"} <span className="text-red-500">*</span>
-							</Label>
-							{scope === "team" && teamsData.teams.length > 0 && (
-								<Select value={scopeId || ""} onValueChange={(value) => setValue("scope_id", value)}>
-									<SelectTrigger className="w-full">
-										<SelectValue placeholder="Select a team..." />
-									</SelectTrigger>
-									<SelectContent>
-										{teamsData.teams.map((team) => (
-											<SelectItem key={team.id} value={team.id}>
-												{team.name}
-											</SelectItem>
-										))}
-									</SelectContent>
-								</Select>
-							)}
-							{scope === "customer" && customersData.customers.length > 0 && (
-								<Select value={scopeId || ""} onValueChange={(value) => setValue("scope_id", value)}>
-									<SelectTrigger className="w-full">
-										<SelectValue placeholder="Select a customer..." />
-									</SelectTrigger>
-									<SelectContent>
-										{customersData.customers.map((customer) => (
-											<SelectItem key={customer.id} value={customer.id}>
-												{customer.name}
-											</SelectItem>
-										))}
-									</SelectContent>
-								</Select>
-							)}
-							{scope === "virtual_key" && vksData.virtual_keys.length > 0 && (
-								<Select value={scopeId || ""} onValueChange={(value) => setValue("scope_id", value)}>
-									<SelectTrigger className="w-full">
-										<SelectValue placeholder="Select a virtual key..." />
-									</SelectTrigger>
-									<SelectContent>
-										{vksData.virtual_keys.map((vk) => (
-											<SelectItem key={vk.id} value={vk.id}>
-												{vk.name}
-											</SelectItem>
-										))}
-									</SelectContent>
-								</Select>
-							)}
-							{((scope === "team" && teamsData.teams.length === 0) ||
-								(scope === "customer" && customersData.customers.length === 0) ||
-								(scope === "virtual_key" && vksData.virtual_keys.length === 0)) && (
+						{/* Description */}
+						<div className="space-y-3">
+							<Label htmlFor="description">Description</Label>
+							<Textarea id="description" placeholder="Describe what this rule does..." rows={2} {...register("description")} />
+						</div>
+
+						{/* Enabled Switch */}
+						<div className="flex items-center justify-between rounded-lg border p-4">
+							<div className="space-y-0.5">
+								<Label htmlFor="enabled">Enable Rule</Label>
+								<p className="text-muted-foreground text-sm">Rule will be active and applied to matching requests</p>
+							</div>
+							<Switch id="enabled" checked={enabled} onCheckedChange={(checked) => setValue("enabled", checked)} />
+						</div>
+
+						{/* Chain Rule Switch */}
+						<div className="flex items-center justify-between rounded-lg border p-4">
+							<div className="space-y-0.5">
+								<Label htmlFor="chain_rule">Chain Rule</Label>
 								<p className="text-muted-foreground text-sm">
-									No {scope === "team" ? "teams" : scope === "customer" ? "customers" : "virtual keys"} available
-								</p>
-							)}
-							{errors.scope_id && <p className="text-destructive text-sm">{errors.scope_id.message}</p>}
-						</div>
-					)}
-
-					<Separator />
-
-					{/* CEL Rule Builder */}
-					<div className="space-y-3">
-						<Label>Rule Builder</Label>
-						<p className="text-muted-foreground text-sm">
-							Build conditions to determine when this rule should apply. Leave empty to apply this rule to all requests.
-						</p>
-						<CELRuleBuilder
-							key={builderKey}
-							initialQuery={query}
-							onChange={handleQueryChange}
-							providers={availableProviders}
-							models={[]}
-							allowCustomModels={true}
-						/>
-					</div>
-
-					{/* Note about Token/Request Limits and Budget Configuration */}
-					<p className="text-muted-foreground text-xs">
-						Note: Ensure token limits, request limits, and budget are configured in{" "}
-						<strong>Model Providers → Configurations → {"{provider}"} → Governance</strong> (provider-level) or{" "}
-						<strong>Model Providers → Budgets & Limits</strong> section (model-level) before using them in routing rules.
-					</p>
-
-					<Separator />
-
-					{/* Routing Targets */}
-					<div className="space-y-3">
-						<div className="flex items-center justify-between">
-							<div>
-								<Label>Routing Targets</Label>
-								<p className="text-muted-foreground mt-0.5 text-xs">
-									Weights must sum to 1. Leave provider or model empty to use the incoming request value.
+									After this rule matches, re-evaluate routing rules using the resolved provider/model as the new context. Useful for
+									composing rules, e.g. normalize a model alias first, then route based on the canonical name.
 								</p>
 							</div>
-							<Button
-								type="button"
-								variant="outline"
-								size="sm"
-								onClick={addTarget}
-								className="shrink-0 gap-2"
-								data-testid="routing-rule-target-add"
-							>
-								<Plus className="h-4 w-4" />
-								Add Target
-							</Button>
+							<Switch
+								id="chain_rule"
+								checked={chainRule}
+								onCheckedChange={(checked) => setValue("chain_rule", checked)}
+								data-testid="routing-rule-chain-rule-switch"
+							/>
 						</div>
 
-						<div className="space-y-3">
-							{targets.map((target, index) => (
-								<TargetRow
-									key={index}
-									target={target}
-									index={index}
-									availableProviders={availableProviders}
-									allKeys={allKeysData}
-									showRemove={targets.length > 1}
-									onUpdate={updateTarget}
-									onRemove={removeTarget}
+						{/* Scope and Priority - Side by Side */}
+						<div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+							<div className="space-y-3">
+								<Label htmlFor="scope">Scope</Label>
+								<Select
+									value={scope}
+									onValueChange={(value) => {
+										setValue("scope", value as any);
+										// Clear scope_id when scope changes
+										setValue("scope_id", "");
+									}}
+								>
+									<SelectTrigger className="w-full">
+										<SelectValue placeholder="Select scope..." />
+									</SelectTrigger>
+									<SelectContent>
+										{ROUTING_RULE_SCOPES.map((scopeOption) => (
+											<SelectItem key={scopeOption.value} value={scopeOption.value}>
+												{scopeOption.label}
+											</SelectItem>
+										))}
+										{(UserPicker || scope === "user") && <SelectItem value="user">User</SelectItem>}
+									</SelectContent>
+								</Select>
+							</div>
+
+							<div className="space-y-3">
+								<Label htmlFor="priority">
+									Priority <span className="text-red-500">*</span>
+								</Label>
+								<Input
+									id="priority"
+									type="number"
+									min={0}
+									max={1000}
+									{...register("priority", {
+										required: "Priority is required",
+										min: { value: 0, message: "Priority must be ≥ 0" },
+										max: { value: 1000, message: "Priority must be ≤ 1000" },
+										valueAsNumber: true,
+									})}
 								/>
-							))}
+								<p className="text-muted-foreground text-xs">Lower numbers = higher priority (0 is highest)</p>
+								{errors.priority && <p className="text-destructive text-sm">{errors.priority.message}</p>}
+							</div>
 						</div>
 
-						{/* Weight sum indicator */}
-						<div
-							className={`flex items-center justify-end gap-2 text-xs font-medium ${Math.abs(totalWeight - 1) > 0.001 ? "text-destructive" : "text-muted-foreground"}`}
-						>
-							Total weight: {totalWeight.toFixed(4)}
-							{Math.abs(totalWeight - 1) > 0.001 && <span className="text-destructive">(must equal 1)</span>}
-						</div>
-					</div>
+						{scope !== "global" && (
+							<div className="space-y-2">
+								<Label htmlFor="scope_id">
+									{scope === "team" ? "Team" : scope === "customer" ? "Customer" : scope === "user" ? "User" : "Virtual Key"}{" "}
+									<span className="text-red-500">*</span>
+								</Label>
+								{/* A rule stores only its scope_id, so there is no name to seed
+								    these with — each selector resolves its own selection. */}
+								{scope === "team" && <TeamSelector value={scopeId || ""} onChange={(value) => setValue("scope_id", value)} />}
+								{scope === "customer" && <CustomerSelector value={scopeId || ""} onChange={(value) => setValue("scope_id", value)} />}
+								{scope === "virtual_key" && <VirtualKeySelector value={scopeId || ""} onChange={(value) => setValue("scope_id", value)} />}
+								{scope === "user" &&
+									(UserPicker ? (
+										<UserPicker value={scopeId || ""} onChange={(value) => setValue("scope_id", value)} />
+									) : (
+										// No user directory in this build: keep a plain input so
+										// existing user-scoped rules remain editable.
+										<Input
+											id="scope_id"
+											data-testid="routing-rule-scope-user-input"
+											placeholder="Governance user ID"
+											value={scopeId || ""}
+											onChange={(e) => setValue("scope_id", e.target.value)}
+										/>
+									))}
+								{/* Teams, customers and virtual keys are all searched lazily inside their
+								    selectors, each of which surfaces its own empty state. */}
+								{errors.scope_id && <p className="text-destructive text-sm">{errors.scope_id.message}</p>}
+							</div>
+						)}
 
-					{/* Fallbacks */}
-					<div className="space-y-3">
-						<div className="flex items-center justify-between">
-							<Label>Fallbacks</Label>
-							<Button
-								type="button"
-								variant="outline"
-								size="sm"
-								onClick={() => setValue("fallbacks", [...(fallbacks || []), ""])}
-								className="gap-2"
+						<Separator />
+
+						{/* CEL Rule Builder */}
+						<div className="space-y-3">
+							<Label>Rule Builder</Label>
+							<p className="text-muted-foreground text-sm">
+								Build conditions to determine when this rule should apply. Leave empty to apply this rule to all requests.
+							</p>
+							<CELRuleBuilder
+								key={builderKey}
+								initialQuery={query}
+								onChange={handleQueryChange}
+								providers={availableProviders}
+								models={[]}
+								allowCustomModels={true}
+								allowCelMode={true}
+								initialMode={conditionMode}
+								initialCel={editingRule?.cel_expression ?? ""}
+								onModeChange={handleModeChange}
+								celError={celError}
+							/>
+						</div>
+
+						{/* Note about Token/Request Limits and Budget Configuration */}
+						<p className="text-muted-foreground text-xs">
+							Note: Ensure token limits, request limits, and budget are configured in{" "}
+							<strong>Model Providers → Configurations → {"{provider}"} → Governance</strong> (provider-level) or{" "}
+							<strong>Model Providers → Budgets & Limits</strong> section (model-level) before using them in routing rules.
+						</p>
+
+						<Separator />
+
+						{/* Routing Targets */}
+						<div className="space-y-3">
+							<div className="flex items-center justify-between">
+								<div>
+									<Label>Routing Targets</Label>
+									<p className="text-muted-foreground mt-0.5 text-xs">
+										Weights must sum to 1. Leave provider or model empty to use the incoming request value.
+									</p>
+								</div>
+								<Button
+									type="button"
+									variant="outline"
+									size="sm"
+									onClick={addTarget}
+									className="shrink-0 gap-2"
+									data-testid="routing-rule-target-add"
+								>
+									<Plus className="h-4 w-4" />
+									Add Target
+								</Button>
+							</div>
+
+							<div className="space-y-3">
+								{targets.map((target, index) => (
+									<TargetRow
+										key={index}
+										target={target}
+										index={index}
+										providerOptions={providerOptions}
+										allKeys={allKeysData}
+										showRemove={targets.length > 1}
+										onUpdate={updateTarget}
+										onRemove={removeTarget}
+									/>
+								))}
+							</div>
+
+							{/* Weight sum indicator */}
+							<div
+								className={`flex items-center justify-end gap-2 text-xs font-medium ${Math.abs(totalWeight - 1) > 0.001 ? "text-destructive" : "text-muted-foreground"}`}
 							>
-								<Plus className="h-4 w-4" />
-								Add Fallback
-							</Button>
+								Total weight: {totalWeight.toFixed(4)}
+								{Math.abs(totalWeight - 1) > 0.001 && <span className="text-destructive">(must equal 1)</span>}
+							</div>
 						</div>
-						<div className="space-y-2">
-							{(fallbacks || []).length === 0 ? (
-								<p className="text-muted-foreground text-sm">No fallbacks configured</p>
-							) : (
-								(fallbacks || []).map((fallback, index) => {
-									// Parse provider/model from fallback string
-									const parts = fallback.split("/");
-									const fbProvider = parts[0] || "";
-									const fbModel = parts[1] || "";
 
-									const handleProviderChange = (newProvider: string) => {
-										const model = fbModel || "";
-										const newFallback = `${newProvider}/${model}`;
-										const newFallbacks = [...fallbacks];
-										newFallbacks[index] = newFallback;
-										setValue("fallbacks", newFallbacks);
-									};
+						{/* Fallbacks */}
+						<div className="space-y-3">
+							<div className="flex items-center justify-between">
+								<div>
+									<Label>Fallbacks</Label>{" "}
+									<p className="text-muted-foreground mt-0.5 text-xs">
+										Provider is required, but model is optional. Leave model empty to use the incoming request value.
+									</p>
+								</div>
+								<Button
+									type="button"
+									variant="outline"
+									size="sm"
+									onClick={() => setValue("fallbacks", [...(fallbacks || []), ""])}
+									className="gap-2"
+								>
+									<Plus className="h-4 w-4" />
+									Add Fallback
+								</Button>
+							</div>
+							<div className="space-y-2">
+								{(fallbacks || []).length === 0 ? (
+									<p className="text-muted-foreground text-sm">No fallbacks configured</p>
+								) : (
+									(fallbacks || []).map((fallback, index) => {
+										// Parse provider/model from fallback string
+										const parts = fallback.split("/");
+										const fbProvider = parts[0] || "";
+										const fbModel = parts.slice(1).join("/");
 
-									const handleModelChange = (newModel: string) => {
-										const prov = fbProvider || "";
-										const newFallback = `${prov}/${newModel}`;
-										const newFallbacks = [...fallbacks];
-										newFallbacks[index] = newFallback;
-										setValue("fallbacks", newFallbacks);
-									};
+										const handleProviderChange = (newProvider: string) => {
+											const model = fbModel || "";
+											const newFallback = `${newProvider}/${model}`;
+											const newFallbacks = [...fallbacks];
+											newFallbacks[index] = newFallback;
+											setValue("fallbacks", newFallbacks);
+										};
 
-									const handleRemove = () => {
-										const newFallbacks = fallbacks.filter((_: string, i: number) => i !== index);
-										setValue("fallbacks", newFallbacks);
-									};
+										const handleModelChange = (newModel: string) => {
+											const prov = fbProvider || "";
+											const newFallback = `${prov}/${newModel}`;
+											const newFallbacks = [...fallbacks];
+											newFallbacks[index] = newFallback;
+											setValue("fallbacks", newFallbacks);
+										};
 
-									return (
-										<div key={index} className="flex items-center gap-2">
-											<div className="flex-1">
-												<Select value={fbProvider} onValueChange={handleProviderChange}>
-													<SelectTrigger className="w-full">
-														<SelectValue placeholder="Select provider..." />
-													</SelectTrigger>
-													<SelectContent>
-														{availableProviders.map((prov) => (
-															<SelectItem key={prov} value={prov}>
-																<div className="flex items-center gap-2">
-																	<RenderProviderIcon provider={prov as ProviderIconType} size="sm" className="h-4 w-4" />
-																	<span>{getProviderLabel(prov)}</span>
-																</div>
-															</SelectItem>
-														))}
-													</SelectContent>
-												</Select>
+										const handleRemove = () => {
+											const newFallbacks = fallbacks.filter((_: string, i: number) => i !== index);
+											setValue("fallbacks", newFallbacks);
+										};
+
+										return (
+											<div key={index} className="flex items-center gap-2">
+												<div className="flex-1">
+													<ComboboxSelect
+														options={providerOptions}
+														value={fbProvider || null}
+														onValueChange={(value) => handleProviderChange(value ?? "")}
+														placeholder="Select provider..."
+														className="h-9"
+														noPortal
+													/>
+												</div>
+												<div className="flex-1">
+													<ModelMultiselect
+														provider={fbProvider || undefined}
+														value={fbModel}
+														onChange={handleModelChange}
+														placeholder="Incoming (optional)"
+														isSingleSelect
+														disabled={!fbProvider}
+														className="!h-9 !min-h-9 w-full"
+													/>
+												</div>
+												<Button
+													type="button"
+													variant="ghost"
+													size="sm"
+													onClick={handleRemove}
+													className="h-9 px-2"
+													aria-label={`Remove fallback ${index + 1}`}
+												>
+													<Trash2 className="h-4 w-4" />
+												</Button>
 											</div>
-											<div className="flex-1">
-												<ModelMultiselect
-													provider={fbProvider || undefined}
-													value={fbModel}
-													onChange={handleModelChange}
-													placeholder="Select model..."
-													isSingleSelect
-													disabled={!fbProvider}
-													className="!h-9 !min-h-9 w-full"
-												/>
-											</div>
-											<Button
-												type="button"
-												variant="ghost"
-												size="sm"
-												onClick={handleRemove}
-												className="h-9 px-2"
-												aria-label={`Remove fallback ${index + 1}`}
-											>
-												<Trash2 className="h-4 w-4" />
-											</Button>
-										</div>
-									);
-								})
-							)}
+										);
+									})
+								)}
+							</div>
+							<p className="text-muted-foreground text-xs">Fallbacks will be used in the order they are defined</p>
 						</div>
-						<p className="text-muted-foreground text-xs">Fallbacks will be used in the order they are defined</p>
 					</div>
-
 					{/* Action Buttons */}
-					<div className="flex justify-end gap-3">
+					<div className="bg-card sticky bottom-0 flex justify-end gap-3 border-t px-4 py-4 md:px-8">
 						<Button type="button" variant="outline" onClick={handleCancel} disabled={isLoading}>
-							<X className="h-4 w-4" />
 							Cancel
 						</Button>
-						<Button type="submit" disabled={isLoading}>
-							<Save className="h-4 w-4" />
+						<Button type="submit" disabled={isLoading || !hasRequiredAccess}>
 							{isEditing ? "Update Rule" : "Save Rule"}
 						</Button>
 					</div>
@@ -627,14 +648,14 @@ export function RoutingRuleSheet({ open, onOpenChange, editingRule, onSuccess }:
 interface TargetRowProps {
 	target: RoutingTargetFormData;
 	index: number;
-	availableProviders: string[];
+	providerOptions: Array<{ label: string; value: string; icon: React.ReactNode }>;
 	allKeys: Array<{ key_id: string; name: string; provider: string }>;
 	showRemove: boolean;
 	onUpdate: (index: number, field: keyof RoutingTargetFormData, value: string | number) => void;
 	onRemove: (index: number) => void;
 }
 
-function TargetRow({ target, index, availableProviders, allKeys, showRemove, onUpdate, onRemove }: TargetRowProps) {
+function TargetRow({ target, index, providerOptions, allKeys, showRemove, onUpdate, onRemove }: TargetRowProps) {
 	const availableKeys = target.provider
 		? allKeys.filter((k) => k.provider === target.provider).map((k) => ({ id: k.key_id, name: k.name }))
 		: [];
@@ -676,39 +697,25 @@ function TargetRow({ target, index, availableProviders, allKeys, showRemove, onU
 				</div>
 			</div>
 
-			<div className="grid grid-cols-2 gap-3">
+			<div className="grid grid-cols-1 gap-3 md:grid-cols-2">
 				<div className="space-y-1.5">
 					<Label id={`routing-target-${index}-provider-label`} className="text-xs">
 						Provider
 					</Label>
 					<div className="flex gap-1.5">
-						<Select
-							value={target.provider}
+						<ComboboxSelect
+							options={providerOptions}
+							value={target.provider || null}
 							onValueChange={(value) => {
-								onUpdate(index, "provider", value);
+								onUpdate(index, "provider", value ?? "");
 								onUpdate(index, "model", "");
 								onUpdate(index, "key_id", "");
 							}}
-						>
-							<SelectTrigger
-								id={`routing-target-${index}-provider-select`}
-								aria-labelledby={`routing-target-${index}-provider-label`}
-								className="h-9 flex-1 text-sm"
-								data-testid={`routing-target-${index}-provider-select`}
-							>
-								<SelectValue placeholder="Incoming (optional)" />
-							</SelectTrigger>
-							<SelectContent>
-								{availableProviders.map((prov) => (
-									<SelectItem key={prov} value={prov}>
-										<div className="flex items-center gap-2">
-											<RenderProviderIcon provider={prov as ProviderIconType} size="sm" className="h-4 w-4" />
-											<span>{getProviderLabel(prov)}</span>
-										</div>
-									</SelectItem>
-								))}
-							</SelectContent>
-						</Select>
+							placeholder="Incoming (optional)"
+							className="h-9 flex-1 text-sm"
+							data-testid={`routing-target-${index}-provider-select`}
+							noPortal
+						/>
 						{target.provider && (
 							<Button
 								type="button"
@@ -767,7 +774,7 @@ function TargetRow({ target, index, availableProviders, allKeys, showRemove, onU
 			{target.provider && (availableKeys.length > 0 || target.key_id) && (
 				<div className="space-y-1.5">
 					<Label id={`routing-target-${index}-apikey-label`} className="text-xs">
-						API Key <span className="text-muted-foreground">(optional — leave unset for load-balanced selection)</span>
+						API Key <span className="text-muted-foreground">(optional; leave unset for load-balanced selection)</span>
 					</Label>
 					<div className="flex gap-1.5">
 						<Select value={target.key_id || ""} onValueChange={(value) => onUpdate(index, "key_id", value)}>

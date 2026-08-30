@@ -16,6 +16,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -71,22 +73,27 @@ func newTestProviderWithServer(t *testing.T, ts *httptest.Server) *BedrockProvid
 	targetURL, err := url.Parse(ts.URL)
 	require.NoError(t, err)
 
-	provider.client = &http.Client{
-		Transport: &redirectTransport{
-			target:    targetURL,
-			transport: ts.Client().Transport,
-		},
-		Timeout: 5 * time.Second,
+	redirect := &redirectTransport{
+		target:    targetURL,
+		transport: ts.Client().Transport,
 	}
+	provider.client = &http.Client{
+		Transport: redirect,
+		Timeout:   5 * time.Second,
+	}
+	// Streaming paths use streamingClient (no Timeout); redirect it to the
+	// test server too, otherwise Bedrock streaming tests would hit the real
+	// AWS endpoint.
+	provider.streamingClient = &http.Client{Transport: redirect}
 	return provider
 }
 
 // testBedrockKey returns a minimal Key with a bearer value so makeStreamingRequest
 // skips IAM signing and proceeds to the HTTP call.
 func testBedrockKey() schemas.Key {
-	region := schemas.NewEnvVar("us-east-1")
+	region := schemas.NewSecretVar("us-east-1")
 	return schemas.Key{
-		Value: *schemas.NewEnvVar("test-api-key"),
+		Value: *schemas.NewSecretVar("test-api-key"),
 		BedrockKeyConfig: &schemas.BedrockKeyConfig{
 			Region: region,
 		},
@@ -102,6 +109,12 @@ func testBedrockCtx() *schemas.BifrostContext {
 func noopPostHookRunner(_ *schemas.BifrostContext, result *schemas.BifrostResponse, err *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError) {
 	return result, err
 }
+
+// testConverseStreamModel is a non-Anthropic, non-OpenAI Bedrock model that routes through
+// the Converse streaming path (and thus the AWS EventStream decoder). OpenAI-family models
+// stream via the Mantle endpoint instead; Anthropic/Claude also route through Converse, but
+// Nova is used here to keep the EventStream-exception cases provider-agnostic.
+const testConverseStreamModel = "amazon.nova-lite-v1:0"
 
 // testChatRequest returns a minimal BifrostChatRequest for streaming tests.
 func testChatRequest() *schemas.BifrostChatRequest {
@@ -177,7 +190,7 @@ func TestChatCompletionStream_StaleConnection_ChunkIsRetryable(t *testing.T) {
 	ctx := testBedrockCtx()
 	key := testBedrockKey()
 
-	streamChan, bifrostErr := provider.ChatCompletionStream(ctx, noopPostHookRunner, key, testChatRequest())
+	streamChan, bifrostErr := provider.ChatCompletionStream(ctx, noopPostHookRunner, nil, key, testChatRequest())
 
 	if bifrostErr != nil {
 		// Error surfaced synchronously (e.g. connection refused before HTTP 200).
@@ -242,7 +255,7 @@ func TestChatCompletionStream_NetOpError_ChunkIsRetryable(t *testing.T) {
 	ctx := testBedrockCtx()
 	key := testBedrockKey()
 
-	streamChan, bifrostErr := provider.ChatCompletionStream(ctx, noopPostHookRunner, key, testChatRequest())
+	streamChan, bifrostErr := provider.ChatCompletionStream(ctx, noopPostHookRunner, nil, key, testChatRequest())
 	if bifrostErr != nil {
 		assert.False(t, bifrostErr.IsBifrostError,
 			"pre-stream network error must be IsBifrostError:false")
@@ -326,7 +339,9 @@ func TestChatCompletionStream_RetryableException_ChunkIsRetryable(t *testing.T) 
 			ctx := testBedrockCtx()
 			key := testBedrockKey()
 
-			streamChan, bifrostErr := provider.ChatCompletionStream(ctx, noopPostHookRunner, key, testChatRequest())
+			req := testChatRequest()
+			req.Model = testConverseStreamModel
+			streamChan, bifrostErr := provider.ChatCompletionStream(ctx, noopPostHookRunner, nil, key, req)
 			require.Nil(t, bifrostErr, "expected EventStream exception to surface as a stream chunk")
 
 			require.NotNil(t, streamChan)
@@ -345,7 +360,7 @@ func TestChatCompletionStream_RetryableException_ChunkIsRetryable(t *testing.T) 
 			assert.False(t, errChunk.BifrostError.IsBifrostError,
 				"%s must be IsBifrostError:false so retry gate can retry it", tc.excType)
 			require.NotNil(t, errChunk.BifrostError.StatusCode,
-				"%s must carry a StatusCode for the retryableStatusCodes gate", tc.excType)
+				"%s must carry a StatusCode for the retry gate", tc.excType)
 			assert.Equal(t, tc.expectedStatus, *errChunk.BifrostError.StatusCode,
 				"%s must map to HTTP %d", tc.excType, tc.expectedStatus)
 		})
@@ -373,7 +388,9 @@ func TestChatCompletionStream_NonRetryableException_IsTerminal(t *testing.T) {
 	ctx := testBedrockCtx()
 	key := testBedrockKey()
 
-	streamChan, bifrostErr := provider.ChatCompletionStream(ctx, noopPostHookRunner, key, testChatRequest())
+	req := testChatRequest()
+	req.Model = testConverseStreamModel
+	streamChan, bifrostErr := provider.ChatCompletionStream(ctx, noopPostHookRunner, nil, key, req)
 	require.Nil(t, bifrostErr, "expected EventStream exception to surface as a stream chunk")
 
 	require.NotNil(t, streamChan)
@@ -440,7 +457,7 @@ func assertRetryableExceptionChunk(t *testing.T, streamChan chan *schemas.Bifros
 	assert.False(t, errChunk.BifrostError.IsBifrostError,
 		"%s must be IsBifrostError:false so retry gate can retry it", excType)
 	require.NotNil(t, errChunk.BifrostError.StatusCode,
-		"%s must carry a StatusCode for the retryableStatusCodes gate", excType)
+		"%s must carry a StatusCode for the retry gate", excType)
 	assert.Equal(t, expectedStatus, *errChunk.BifrostError.StatusCode,
 		"%s must map to HTTP %d", excType, expectedStatus)
 }
@@ -476,7 +493,7 @@ func TestTextCompletionStream_RetryableException_ChunkIsRetryable(t *testing.T) 
 			defer ts.Close()
 
 			provider := newTestProviderWithServer(t, ts)
-			streamChan, bifrostErr := provider.TextCompletionStream(testBedrockCtx(), noopPostHookRunner, testBedrockKey(), testTextCompletionRequest())
+			streamChan, bifrostErr := provider.TextCompletionStream(testBedrockCtx(), noopPostHookRunner, nil, testBedrockKey(), testTextCompletionRequest())
 			assertRetryableExceptionChunk(t, streamChan, bifrostErr, tc.excType, tc.expectedStatus)
 		})
 	}
@@ -512,7 +529,9 @@ func TestResponsesStream_RetryableException_ChunkIsRetryable(t *testing.T) {
 			defer ts.Close()
 
 			provider := newTestProviderWithServer(t, ts)
-			streamChan, bifrostErr := provider.ResponsesStream(testBedrockCtx(), noopPostHookRunner, testBedrockKey(), testResponsesRequest())
+			req := testResponsesRequest()
+			req.Model = testConverseStreamModel
+			streamChan, bifrostErr := provider.ResponsesStream(testBedrockCtx(), noopPostHookRunner, nil, testBedrockKey(), req)
 			assertRetryableExceptionChunk(t, streamChan, bifrostErr, tc.excType, tc.expectedStatus)
 		})
 	}
@@ -542,14 +561,14 @@ func generateTestCACert(t *testing.T) string {
 func TestBedrockTransportHTTP2Config(t *testing.T) {
 	config := &schemas.ProviderConfig{
 		NetworkConfig: schemas.NetworkConfig{
-			DefaultRequestTimeoutInSeconds: 30,
+			DefaultRequestTimeoutInSeconds: 300,
 			MaxConnsPerHost:                5000,
 			EnforceHTTP2:                   true,
 		},
 	}
 	config.CheckAndSetDefaults()
 
-	provider, err := NewBedrockProvider(config, nil)
+	provider, err := NewBedrockProvider(config, noopLogger{})
 	require.NoError(t, err)
 	require.NotNil(t, provider)
 
@@ -560,18 +579,56 @@ func TestBedrockTransportHTTP2Config(t *testing.T) {
 	assert.Equal(t, schemas.DefaultMaxIdleConnsPerHost, transport.MaxIdleConnsPerHost)
 	assert.Equal(t, schemas.DefaultMaxIdleConnsPerHost, transport.MaxIdleConns)
 	assert.True(t, transport.ForceAttemptHTTP2)
+	assert.Nil(t, transport.HTTP2, "ping keepalive must stay off when the interval is unset")
+}
+
+func TestBedrockTransportHTTP2PingKeepalive(t *testing.T) {
+	newTransport := func(t *testing.T, enforceHTTP2 bool, pingIntervalSeconds int) *http.Transport {
+		t.Helper()
+		config := &schemas.ProviderConfig{
+			NetworkConfig: schemas.NetworkConfig{
+				DefaultRequestTimeoutInSeconds: 300,
+				EnforceHTTP2:                   enforceHTTP2,
+				HTTP2PingIntervalInSeconds:     pingIntervalSeconds,
+			},
+		}
+		config.CheckAndSetDefaults()
+
+		provider, err := NewBedrockProvider(config, noopLogger{})
+		require.NoError(t, err)
+
+		transport, ok := provider.client.Transport.(*http.Transport)
+		require.True(t, ok, "transport should be *http.Transport")
+		return transport
+	}
+
+	t.Run("enforced with a positive interval configures the PING keepalive", func(t *testing.T) {
+		transport := newTransport(t, true, 45)
+		require.NotNil(t, transport.HTTP2, "enforce_http2 + positive interval must set transport.HTTP2")
+		assert.Equal(t, 45*time.Second, transport.HTTP2.SendPingTimeout)
+	})
+
+	t.Run("enforced with a zero interval leaves the keepalive off", func(t *testing.T) {
+		transport := newTransport(t, true, 0)
+		assert.Nil(t, transport.HTTP2, "enforce_http2 alone must not imply pinging")
+	})
+
+	t.Run("non-enforced with a positive interval leaves the keepalive off", func(t *testing.T) {
+		transport := newTransport(t, false, 45)
+		assert.Nil(t, transport.HTTP2, "a ping interval without enforce_http2 must be a no-op")
+	})
 }
 
 func TestBedrockTransportCustomMaxConns(t *testing.T) {
 	config := &schemas.ProviderConfig{
 		NetworkConfig: schemas.NetworkConfig{
-			DefaultRequestTimeoutInSeconds: 30,
+			DefaultRequestTimeoutInSeconds: 300,
 			MaxConnsPerHost:                50,
 		},
 	}
 	config.CheckAndSetDefaults()
 
-	provider, err := NewBedrockProvider(config, nil)
+	provider, err := NewBedrockProvider(config, noopLogger{})
 	require.NoError(t, err)
 
 	transport, ok := provider.client.Transport.(*http.Transport)
@@ -585,7 +642,7 @@ func TestBedrockTransportCustomMaxConns(t *testing.T) {
 func TestBedrockTransportDefaultMaxConns(t *testing.T) {
 	config := &schemas.ProviderConfig{
 		NetworkConfig: schemas.NetworkConfig{
-			DefaultRequestTimeoutInSeconds: 30,
+			DefaultRequestTimeoutInSeconds: 300,
 			// MaxConnsPerHost left as 0 — should default to 5000
 		},
 	}
@@ -593,7 +650,7 @@ func TestBedrockTransportDefaultMaxConns(t *testing.T) {
 
 	assert.Equal(t, schemas.DefaultMaxConnsPerHost, config.NetworkConfig.MaxConnsPerHost)
 
-	provider, err := NewBedrockProvider(config, nil)
+	provider, err := NewBedrockProvider(config, noopLogger{})
 	require.NoError(t, err)
 
 	transport, ok := provider.client.Transport.(*http.Transport)
@@ -607,14 +664,14 @@ func TestBedrockTransportDefaultMaxConns(t *testing.T) {
 func TestBedrockTransportTLSInsecureSkipVerify(t *testing.T) {
 	config := &schemas.ProviderConfig{
 		NetworkConfig: schemas.NetworkConfig{
-			DefaultRequestTimeoutInSeconds: 30,
+			DefaultRequestTimeoutInSeconds: 300,
 			InsecureSkipVerify:             true,
 			EnforceHTTP2:                   true,
 		},
 	}
 	config.CheckAndSetDefaults()
 
-	provider, err := NewBedrockProvider(config, nil)
+	provider, err := NewBedrockProvider(config, noopLogger{})
 	require.NoError(t, err)
 
 	transport, ok := provider.client.Transport.(*http.Transport)
@@ -631,14 +688,14 @@ func TestBedrockTransportTLSCACert(t *testing.T) {
 
 	config := &schemas.ProviderConfig{
 		NetworkConfig: schemas.NetworkConfig{
-			DefaultRequestTimeoutInSeconds: 30,
-			CACertPEM:                      testCACert,
+			DefaultRequestTimeoutInSeconds: 300,
+			CACertPEM:                      schemas.NewSecretVar(testCACert),
 			EnforceHTTP2:                   true,
 		},
 	}
 	config.CheckAndSetDefaults()
 
-	provider, err := NewBedrockProvider(config, nil)
+	provider, err := NewBedrockProvider(config, noopLogger{})
 	require.NoError(t, err)
 
 	transport, ok := provider.client.Transport.(*http.Transport)
@@ -652,13 +709,13 @@ func TestBedrockTransportTLSCACert(t *testing.T) {
 func TestBedrockTransportDefaultTLS(t *testing.T) {
 	config := &schemas.ProviderConfig{
 		NetworkConfig: schemas.NetworkConfig{
-			DefaultRequestTimeoutInSeconds: 30,
+			DefaultRequestTimeoutInSeconds: 300,
 			// No TLS settings — should use system defaults
 		},
 	}
 	config.CheckAndSetDefaults()
 
-	provider, err := NewBedrockProvider(config, nil)
+	provider, err := NewBedrockProvider(config, noopLogger{})
 	require.NoError(t, err)
 
 	transport, ok := provider.client.Transport.(*http.Transport)
@@ -672,13 +729,13 @@ func TestBedrockTransportDefaultTLS(t *testing.T) {
 func TestBedrockTransportEnforceHTTP2(t *testing.T) {
 	config := &schemas.ProviderConfig{
 		NetworkConfig: schemas.NetworkConfig{
-			DefaultRequestTimeoutInSeconds: 30,
+			DefaultRequestTimeoutInSeconds: 300,
 			EnforceHTTP2:                   true,
 		},
 	}
 	config.CheckAndSetDefaults()
 
-	provider, err := NewBedrockProvider(config, nil)
+	provider, err := NewBedrockProvider(config, noopLogger{})
 	require.NoError(t, err)
 
 	transport, ok := provider.client.Transport.(*http.Transport)
@@ -691,13 +748,13 @@ func TestBedrockTransportEnforceHTTP2(t *testing.T) {
 func TestBedrockTransportEnforceHTTP2Disabled(t *testing.T) {
 	config := &schemas.ProviderConfig{
 		NetworkConfig: schemas.NetworkConfig{
-			DefaultRequestTimeoutInSeconds: 30,
+			DefaultRequestTimeoutInSeconds: 300,
 			EnforceHTTP2:                   false,
 		},
 	}
 	config.CheckAndSetDefaults()
 
-	provider, err := NewBedrockProvider(config, nil)
+	provider, err := NewBedrockProvider(config, noopLogger{})
 	require.NoError(t, err)
 
 	transport, ok := provider.client.Transport.(*http.Transport)
@@ -706,4 +763,88 @@ func TestBedrockTransportEnforceHTTP2Disabled(t *testing.T) {
 	// TLSNextProto must be set to empty map to truly disable HTTP/2 ALPN negotiation
 	assert.NotNil(t, transport.TLSNextProto)
 	assert.Empty(t, transport.TLSNextProto)
+}
+
+// TestSignAWSRequest_ExcludesVolatileHeadersFromSignature locks in the fix for the
+// "signature we calculated does not match" 403s on Bedrock. The AWS SDK signs every header
+// left on the request, so client/proxy headers forwarded from the /anthropic integration
+// ended up in SignedHeaders. Any hop that rewrites one of them (x-forwarded-for gains the
+// NAT address in transit) then invalidates the signature. AWS's signing guide requires only
+// host and x-amz-*, and explicitly warns against signing headers "mutated by proxies, load
+// balancers, and the nodes in a distributed system". Volatile headers are lifted out for
+// signing and restored afterwards; only Bifrost-internal x-bf-* is dropped for good.
+func TestSignAWSRequest_ExcludesVolatileHeadersFromSignature(t *testing.T) {
+	volatile := map[string]string{
+		"x-forwarded-for":   "10.30.10.147",
+		"x-forwarded-proto": "https",
+		"x-real-ip":         "10.30.10.147",
+		"x-request-id":      "57bac1b7-1831-4a0a-97cb-af8e87329147",
+		"x-bf-vk":           "sk-bf-secret-should-never-reach-aws",
+		"connection":        "keep-alive",
+	}
+	kept := map[string]string{
+		"anthropic-beta":  "interleaved-thinking-2025-05-14",
+		"accept-encoding": "identity", // deliberately set for eventstream TTFB (#4542)
+		"x-amz-target":    "converse",
+	}
+
+	req, err := http.NewRequest(http.MethodPost, "https://bedrock-runtime.us-east-1.amazonaws.com/model/m/converse-stream", strings.NewReader(`{"a":1}`))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	for k, v := range volatile {
+		req.Header.Set(k, v)
+	}
+	for k, v := range kept {
+		req.Header.Set(k, v)
+	}
+
+	ctx := schemas.NewBifrostContext(context.Background(), schemas.NoDeadline)
+	keyCfg := &schemas.BedrockKeyConfig{
+		AccessKey: *schemas.NewSecretVar("AKIAIOSFODNN7EXAMPLE"),
+		SecretKey: *schemas.NewSecretVar("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+	}
+	if bifrostErr := signAWSRequest(ctx, req, keyCfg, "us-east-1", bedrockSigningService); bifrostErr != nil {
+		t.Fatalf("signAWSRequest failed: %s", bifrostErr.Error.Message)
+	}
+
+	auth := req.Header.Get("Authorization")
+	_, signedPart, found := strings.Cut(auth, "SignedHeaders=")
+	if !found {
+		t.Fatalf("no SignedHeaders in Authorization: %q", auth)
+	}
+	signedHeadersStr, _, _ := strings.Cut(signedPart, ",")
+	signedHeaders := strings.Split(signedHeadersStr, ";")
+
+	// None of the volatile headers may be covered by the signature.
+	for name := range volatile {
+		if slices.Contains(signedHeaders, name) {
+			t.Errorf("%q is in SignedHeaders (%q) — a proxy rewriting it breaks SigV4", name, signedHeadersStr)
+		}
+	}
+
+	// Bifrost-internal headers carry the caller's virtual key and must not reach AWS at all.
+	if got := req.Header.Get("x-bf-vk"); got != "" {
+		t.Errorf("x-bf-vk was forwarded upstream with value %q", got)
+	}
+
+	// Every other volatile header is restored after signing, so the wire is unchanged.
+	for name, want := range volatile {
+		if strings.HasPrefix(name, internalHeaderPrefix) {
+			continue
+		}
+		if got := req.Header.Get(name); got != want {
+			t.Errorf("%q should be restored after signing: got %q, want %q", name, got, want)
+		}
+	}
+
+	// Headers Bifrost controls must survive untouched and stay signed where required.
+	for name, want := range kept {
+		if got := req.Header.Get(name); got != want {
+			t.Errorf("%q should survive signing: got %q, want %q", name, got, want)
+		}
+	}
+	if !slices.Contains(signedHeaders, "host") {
+		t.Errorf("host must be signed; SignedHeaders=%q", signedHeadersStr)
+	}
 }

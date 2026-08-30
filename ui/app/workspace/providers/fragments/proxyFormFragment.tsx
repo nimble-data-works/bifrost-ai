@@ -1,15 +1,17 @@
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { SecretVarInput } from "@/components/ui/secretVarInput";
 import { Form, FormControl, FormDescription, FormField, FormItem, FormLabel, FormMessage } from "@/components/ui/form";
-import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Textarea } from "@/components/ui/textarea";
 import { getErrorMessage, setProviderFormDirtyState, useAppDispatch } from "@/lib/store";
 import { useUpdateProviderMutation } from "@/lib/store/apis/providersApi";
 import { ModelProvider } from "@/lib/types/config";
-import { proxyOnlyFormSchema, type ProxyOnlyFormSchema } from "@/lib/types/schemas";
+import { proxyOnlyFormSchema, type SecretVar, type ProxyOnlyFormSchema } from "@/lib/types/schemas";
 import { cn } from "@/lib/utils";
+import { toSecretVarFormValue, toOptionalSecretVarPayload } from "@/lib/utils/secretVarForm";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
 import { zodResolver } from "@hookform/resolvers/zod";
+import { Info } from "lucide-react";
 import { useEffect } from "react";
 import { useForm } from "react-hook-form";
 import { toast } from "sonner";
@@ -30,26 +32,26 @@ export function ProxyFormFragment({ provider }: ProxyFormFragmentProps) {
 		defaultValues: {
 			proxy_config: {
 				type: provider.proxy_config?.type,
-				url: provider.proxy_config?.url || "",
-				username: provider.proxy_config?.username || "",
-				password: provider.proxy_config?.password || "",
-				ca_cert_pem: provider.proxy_config?.ca_cert_pem || "",
+				url: toSecretVarFormValue(provider.proxy_config?.url as SecretVar | string | undefined),
+				username: toSecretVarFormValue(provider.proxy_config?.username as SecretVar | string | undefined),
+				password: toSecretVarFormValue(provider.proxy_config?.password as SecretVar | string | undefined),
+				ca_cert_pem: toSecretVarFormValue(provider.proxy_config?.ca_cert_pem as SecretVar | string | undefined),
 			},
 		},
 	});
 
 	useEffect(() => {
 		dispatch(setProviderFormDirtyState(form.formState.isDirty));
-	}, [form.formState.isDirty]);
+	}, [form.formState.isDirty, dispatch]);
 
 	useEffect(() => {
 		form.reset({
 			proxy_config: {
 				type: provider.proxy_config?.type,
-				url: provider.proxy_config?.url || "",
-				username: provider.proxy_config?.username || "",
-				password: provider.proxy_config?.password || "",
-				ca_cert_pem: provider.proxy_config?.ca_cert_pem || "",
+				url: toSecretVarFormValue(provider.proxy_config?.url as SecretVar | string | undefined),
+				username: toSecretVarFormValue(provider.proxy_config?.username as SecretVar | string | undefined),
+				password: toSecretVarFormValue(provider.proxy_config?.password as SecretVar | string | undefined),
+				ca_cert_pem: toSecretVarFormValue(provider.proxy_config?.ca_cert_pem as SecretVar | string | undefined),
 			},
 		});
 	}, [form, provider.name, provider.proxy_config]);
@@ -61,10 +63,10 @@ export function ProxyFormFragment({ provider }: ProxyFormFragmentProps) {
 			buildProviderUpdatePayload(provider, {
 				proxy_config: {
 					type: data.proxy_config?.type ?? "none",
-					url: data.proxy_config?.url || undefined,
-					username: data.proxy_config?.username || undefined,
-					password: data.proxy_config?.password || undefined,
-					ca_cert_pem: data.proxy_config?.ca_cert_pem || undefined,
+					url: toOptionalSecretVarPayload(data.proxy_config?.url),
+					username: toOptionalSecretVarPayload(data.proxy_config?.username),
+					password: toOptionalSecretVarPayload(data.proxy_config?.password),
+					ca_cert_pem: toOptionalSecretVarPayload(data.proxy_config?.ca_cert_pem),
 				},
 			}),
 		)
@@ -82,8 +84,15 @@ export function ProxyFormFragment({ provider }: ProxyFormFragmentProps) {
 
 	return (
 		<Form {...form}>
-			<form onSubmit={form.handleSubmit(onSubmit)} className="space-y-6 px-6">
+			<form onSubmit={form.handleSubmit(onSubmit)} className="space-y-6 px-4 md:px-6">
 				{/* Proxy Configuration */}
+				<Alert>
+					<Info className="h-4 w-4" />
+					<AlertDescription>
+						Applies to HTTP requests and WebSocket-based Realtime/Responses connections. WebRTC-based Realtime sessions use a separate media
+						path not covered by this proxy.
+					</AlertDescription>
+				</Alert>
 				<div className="space-y-4">
 					<div className="space-y-4">
 						<FormField
@@ -127,18 +136,19 @@ export function ProxyFormFragment({ provider }: ProxyFormFragmentProps) {
 										<FormItem>
 											<FormLabel>Proxy URL</FormLabel>
 											<FormControl>
-												<Input
-													placeholder="http://proxy.example.com"
+												<SecretVarInput
+													placeholder="http://proxy.example.com or env.OPENAI_PROXY_URL"
 													{...field}
-													value={field.value || ""}
+													value={field.value}
 													disabled={!hasUpdateProviderAccess}
+													data-testid="env-var-proxy-url"
 												/>
 											</FormControl>
 											<FormMessage />
 										</FormItem>
 									)}
 								/>
-								<div className="grid grid-cols-2 gap-4">
+								<div className="grid grid-cols-1 gap-4 md:grid-cols-2">
 									<FormField
 										control={form.control}
 										name="proxy_config.username"
@@ -146,7 +156,13 @@ export function ProxyFormFragment({ provider }: ProxyFormFragmentProps) {
 											<FormItem>
 												<FormLabel>Username</FormLabel>
 												<FormControl>
-													<Input placeholder="Proxy username" {...field} value={field.value || ""} disabled={!hasUpdateProviderAccess} />
+													<SecretVarInput
+														placeholder="Proxy username or env.OPENAI_PROXY_USERNAME"
+														{...field}
+														value={field.value}
+														disabled={!hasUpdateProviderAccess}
+														data-testid="env-var-proxy-username"
+													/>
 												</FormControl>
 												<FormMessage />
 											</FormItem>
@@ -159,12 +175,15 @@ export function ProxyFormFragment({ provider }: ProxyFormFragmentProps) {
 											<FormItem>
 												<FormLabel>Password</FormLabel>
 												<FormControl>
-													<Input
+													<SecretVarInput
 														type="password"
-														placeholder="Proxy password"
+														placeholder="Proxy password or env.OPENAI_PROXY_PASSWORD"
+														hideValueWhenEnv
+														redactNonEnvValue
 														{...field}
-														value={field.value || ""}
+														value={field.value}
 														disabled={!hasUpdateProviderAccess}
+														data-testid="env-var-proxy-password"
 													/>
 												</FormControl>
 												<FormMessage />
@@ -179,17 +198,22 @@ export function ProxyFormFragment({ provider }: ProxyFormFragmentProps) {
 										<FormItem>
 											<FormLabel>CA Certificate (PEM) (Optional)</FormLabel>
 											<FormControl>
-												<Textarea
-													placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----"
+												<SecretVarInput
+													variant="textarea"
+													placeholder="-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE----- or env.OPENAI_PROXY_CA_CERT_PEM"
 													className="font-mono text-xs"
 													rows={6}
+													hideValueWhenEnv
+													redactNonEnvValue
 													{...field}
-													value={field.value || ""}
+													value={field.value}
 													disabled={!hasUpdateProviderAccess}
+													data-testid="env-var-proxy-ca-cert-pem"
 												/>
 											</FormControl>
 											<FormDescription>
-												PEM-encoded CA certificate to trust for TLS connections through SSL-intercepting proxies
+												PEM-encoded CA certificate to trust for TLS connections through SSL-intercepting proxies. You can also use
+												<code> env.YOUR_PROXY_CA_CERT_VAR</code>.
 											</FormDescription>
 											<FormMessage />
 										</FormItem>
@@ -201,12 +225,12 @@ export function ProxyFormFragment({ provider }: ProxyFormFragmentProps) {
 				</div>
 
 				{/* Form Actions */}
-				<div className="flex justify-end space-x-2 pb-6">
+				<div className="mb-6 flex justify-end space-x-2">
 					<Button
 						type="button"
 						variant="outline"
 						onClick={() => {
-							onSubmit({ proxy_config: { type: "none", url: "" } });
+							onSubmit({ proxy_config: { type: "none" } });
 						}}
 						disabled={!hasUpdateProviderAccess || isUpdatingProvider || !provider.proxy_config || provider.proxy_config.type === "none"}
 					>
@@ -214,7 +238,7 @@ export function ProxyFormFragment({ provider }: ProxyFormFragmentProps) {
 					</Button>
 					<Button
 						type="submit"
-						disabled={!form.formState.isDirty || !form.formState.isValid || !hasUpdateProviderAccess || isUpdatingProvider}
+						disabled={!form.formState.isDirty || !hasUpdateProviderAccess || isUpdatingProvider}
 						isLoading={isUpdatingProvider}
 					>
 						Save Proxy Configuration

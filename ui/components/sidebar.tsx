@@ -1,25 +1,35 @@
 import {
 	ArrowUpRight,
+	BadgeCheck,
+	BadgeInfo,
+	BookOpenText,
 	BookUser,
 	Boxes,
 	BoxIcon,
-	BugIcon,
 	Building,
 	Building2,
 	ChartColumnBig,
 	ChevronsLeftRightEllipsis,
+	CircuitBoard,
 	Construction,
 	DatabaseZap,
-	FlaskConical,
+	Flag,
 	FolderGit,
+	Gavel,
+	GitCompareArrows,
 	Globe,
+	Hexagon,
+	History,
 	KeyRound,
 	Landmark,
+	LaptopMinimalCheck,
 	LayoutGrid,
-	LogOut,
 	Logs,
+	Megaphone,
 	Network,
+	Palette,
 	PanelLeftClose,
+	PanelLeftOpen,
 	Plug,
 	Puzzle,
 	ScrollText,
@@ -28,21 +38,20 @@ import {
 	Settings,
 	Settings2Icon,
 	ShieldCheck,
-	ShieldUser,
 	Shuffle,
+	Siren,
 	SlidersHorizontal,
 	Telescope,
 	ToolCase,
 	TrendingUp,
-	User,
 	UserRoundCheck,
 	Users,
 	Wallet,
-	WalletCards
+	WalletCards,
+	Webhook,
 } from "lucide-react";
 
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { Separator } from "@/components/ui/separator";
 import {
 	Sidebar,
 	SidebarContent,
@@ -57,26 +66,28 @@ import {
 	SidebarMenuSubItem,
 	useSidebar,
 } from "@/components/ui/sidebar";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { HIDDEN_UNTIL_NAV_COOKIE, REMIND_LATER_COOKIE, useOnboardingChecklist } from "@/hooks/useOnboardingChecklist";
 import { useWebSocket } from "@/hooks/useWebSocket";
-import { IS_ENTERPRISE, TRIAL_EXPIRY } from "@/lib/constants/config";
-import { useGetCoreConfigQuery, useGetLatestReleaseQuery, useGetVersionQuery, useLogoutMutation } from "@/lib/store";
-import { cn } from "@/lib/utils";
+import { IS_ENTERPRISE } from "@/lib/constants/config";
+import { useBranding } from "@/lib/hooks/useBranding";
+import { useGetCoreConfigQuery, useGetLatestReleaseQuery, useGetVersionQuery } from "@/lib/store";
+import PoweredByBifrost from "@enterprise/components/branding/poweredByBifrost";
 import { RbacOperation, RbacResource, useRbac } from "@enterprise/lib";
-import type { UserInfo } from "@enterprise/lib/store/utils/tokenManager";
-import { getUserInfo } from "@enterprise/lib/store/utils/tokenManager";
-import { BooksIcon, DiscordLogoIcon, GithubLogoIcon } from "@phosphor-icons/react";
 import { Link, useLocation, useNavigate } from "@tanstack/react-router";
-import { differenceInDays } from "date-fns";
 import { ChevronRight } from "lucide-react";
 import { useTheme } from "next-themes";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useCookies } from "react-cookie";
-import { ThemeToggle } from "./themeToggle";
 import { Badge } from "./ui/badge";
 import { PromoCardStack } from "./ui/promoCardStack";
 
 // Cookie name for dismissing production setup card
 const PRODUCTION_SETUP_DISMISSED_COOKIE = "bifrost_production_setup_dismissed";
+// Closing the "setup checklist incomplete" promo card only snoozes that card
+// for a day — separate from the widget's own hidden/snoozed cookies, so it
+// doesn't affect whether the floating widget itself reappears on next nav.
+const ONBOARDING_CARD_DISMISSED_COOKIE = "bifrost_onboarding_card_dismissed";
 
 // Custom MCP Icon Component
 const MCPIcon = ({ className }: { className?: string }) => (
@@ -98,32 +109,6 @@ const MCPIcon = ({ className }: { className?: string }) => (
 );
 
 // Main navigation items
-
-// External links
-const externalLinks = [
-	{
-		title: "Discord Server",
-		url: "https://discord.gg/exN5KAydbU",
-		icon: DiscordLogoIcon,
-	},
-	{
-		title: "GitHub Repository",
-		url: "https://github.com/maximhq/bifrost",
-		icon: GithubLogoIcon,
-	},
-	{
-		title: "Report a bug",
-		url: "https://github.com/maximhq/bifrost/issues/new?title=[Bug Report]&labels=bug&type=bug&projects=maximhq/1",
-		icon: BugIcon,
-		strokeWidth: 1.5,
-	},
-	{
-		title: "Full Documentation",
-		url: "https://docs.getbifrost.ai",
-		icon: BooksIcon,
-		strokeWidth: 1,
-	},
-];
 
 // Base promotional card (memoized outside component to prevent recreation)
 const productionSetupHelpCard = {
@@ -159,12 +144,35 @@ interface SidebarItem {
 	hasAccess: boolean;
 	subItems?: SidebarItem[];
 	tag?: string;
+	new?: boolean;
 	isExternal?: boolean;
 	queryParam?: string; // Optional: for tab-based subitems (e.g., "client-settings")
 }
 
 const getSidebarItemHref = (item: Pick<SidebarItem, "url" | "queryParam">) => {
 	return item.queryParam ? `${item.url}?tab=${item.queryParam}` : item.url;
+};
+
+const slug = (s: string) => s.toLowerCase().replace(/\s+/g, "-");
+
+const TimeFilterPages = new Set(["/workspace/dashboard", "/workspace/logs", "/workspace/mcp-logs"]);
+
+const preserveTimeFilters = (baseHref: string, subItemUrl: string, pathname: string, search: string): string => {
+	if (TimeFilterPages.has(subItemUrl) && TimeFilterPages.has(pathname)) {
+		const currentParams = new URLSearchParams(search);
+		const startTime = currentParams.get("start_time");
+		const endTime = currentParams.get("end_time");
+		const period = currentParams.get("period");
+		if ((startTime && endTime) || period) {
+			const params = new URLSearchParams();
+			if (startTime) params.set("start_time", startTime);
+			if (endTime) params.set("end_time", endTime);
+			if (period) params.set("period", period);
+			const sep = baseHref.includes("?") ? "&" : "?";
+			return `${baseHref}${sep}${params.toString()}`;
+		}
+	}
+	return baseHref;
 };
 
 const SidebarItemView = ({
@@ -175,6 +183,7 @@ const SidebarItemView = ({
 	isExpanded,
 	onToggle,
 	pathname,
+	search,
 	isSidebarCollapsed,
 	expandSidebar,
 	highlightedUrl,
@@ -186,13 +195,36 @@ const SidebarItemView = ({
 	isExpanded?: boolean;
 	onToggle?: () => void;
 	pathname: string;
+	search: string;
 	isSidebarCollapsed: boolean;
 	expandSidebar: () => void;
 	highlightedUrl?: string;
 }) => {
+	const [flyoutOpen, setFlyoutOpen] = useState(false);
+	const flyoutCloseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+	const openFlyout = () => {
+		if (flyoutCloseTimer.current) clearTimeout(flyoutCloseTimer.current);
+		setFlyoutOpen(true);
+	};
+	const closeFlyout = () => {
+		if (flyoutCloseTimer.current) clearTimeout(flyoutCloseTimer.current);
+		flyoutCloseTimer.current = setTimeout(() => {
+			setFlyoutOpen(false);
+			flyoutCloseTimer.current = null;
+		}, 80);
+	};
+	useEffect(() => {
+		return () => {
+			if (flyoutCloseTimer.current) clearTimeout(flyoutCloseTimer.current);
+		};
+	}, []);
 	const hasSubItems = "subItems" in item && item.subItems && item.subItems.length > 0;
 	const isRouteMatch = (url: string) => {
-		if (url === "/workspace/custom-pricing") return pathname === url;
+		// Exact-match base paths that have sibling tab routes nested under them, so the base
+		// tab isn't also highlighted when a child tab (e.g. /settings) is active.
+		if (url === "/workspace/custom-pricing" || url === "/workspace/adaptive-routing") return pathname === url;
+		// Avoid double-highlighting with "/workspace/mcp-registry/library"
+		if (url === "/workspace/mcp-registry") return !pathname.startsWith("/workspace/mcp-registry/library") && pathname.startsWith(url);
 		return pathname.startsWith(url);
 	};
 	const isAnySubItemActive =
@@ -219,7 +251,7 @@ const SidebarItemView = ({
 
 	const isHighlighted = !hasSubItems && highlightedUrl === item.url;
 
-	const buttonClassName = `relative h-7.5 cursor-pointer rounded-sm border px-3 transition-all duration-200 ${
+	const buttonClassName = `group/nav-item relative h-7.5 cursor-pointer rounded-sm border px-3 transition-all duration-200 ${
 		isHighlighted
 			? "bg-sidebar-accent text-accent-foreground border-primary/20"
 			: isActive || isAnySubItemActive
@@ -262,7 +294,12 @@ const SidebarItemView = ({
 	let menuButton: React.ReactNode;
 	if (hasSubItems) {
 		menuButton = (
-			<SidebarMenuButton tooltip={item.title} className={buttonClassName} onClick={handleClick}>
+			<SidebarMenuButton
+				tooltip={isSidebarCollapsed ? undefined : item.title}
+				className={buttonClassName}
+				onClick={handleClick}
+				data-testid={`sidebar-item-btn-${slug(item.title)}`}
+			>
 				{innerContent}
 			</SidebarMenuButton>
 		);
@@ -275,7 +312,13 @@ const SidebarItemView = ({
 	} else if (isExternal) {
 		menuButton = (
 			<SidebarMenuButton asChild tooltip={item.title} className={buttonClassName}>
-				<a href={item.url} target="_blank" rel="noopener noreferrer" data-nav-url={item.url}>
+				<a
+					href={item.url}
+					target="_blank"
+					rel="noopener noreferrer"
+					data-nav-url={item.url}
+					onClick={isSidebarCollapsed ? (e: React.MouseEvent) => e.stopPropagation() : undefined}
+				>
 					{innerContent}
 				</a>
 			</SidebarMenuButton>
@@ -283,7 +326,12 @@ const SidebarItemView = ({
 	} else {
 		menuButton = (
 			<SidebarMenuButton asChild tooltip={item.title} className={buttonClassName}>
-				<Link to={item.url as any} preload="intent" data-nav-url={item.url}>
+				<Link
+					to={item.url}
+					preload="intent"
+					data-nav-url={item.url}
+					onClick={isSidebarCollapsed ? (e: React.MouseEvent) => e.stopPropagation() : undefined}
+				>
 					{innerContent}
 				</Link>
 			</SidebarMenuButton>
@@ -292,14 +340,75 @@ const SidebarItemView = ({
 
 	return (
 		<SidebarMenuItem key={item.title}>
-			{menuButton}
+			{isSidebarCollapsed && hasSubItems ? (
+				<Popover open={flyoutOpen} onOpenChange={setFlyoutOpen}>
+					<PopoverTrigger asChild onMouseEnter={openFlyout} onMouseLeave={closeFlyout}>
+						<div data-testid={`sidebar-flyout-trigger-${slug(item.title)}`}>{menuButton}</div>
+					</PopoverTrigger>
+					<PopoverContent
+						side="right"
+						align="start"
+						sideOffset={8}
+						className="w-48 p-1"
+						onMouseEnter={openFlyout}
+						onMouseLeave={closeFlyout}
+						data-testid={`sidebar-flyout-content-${slug(item.title)}`}
+					>
+						<div className="text-muted-foreground px-2 py-1.5 text-xs font-medium">{item.title}</div>
+						{item.subItems?.map((subItem) => {
+							const baseHref = getSidebarItemHref(subItem);
+							const href = preserveTimeFilters(baseHref, subItem.url, pathname, search);
+							const isSubItemActive = subItem.queryParam ? pathname === subItem.url : isRouteMatch(subItem.url);
+							const SubItemIcon = subItem.icon;
+							const subSlug = slug(subItem.title);
+							const inner = (
+								<div className="flex items-center gap-2">
+									{SubItemIcon && <SubItemIcon className={`h-3.5 w-3.5 ${isSubItemActive ? "text-primary" : "text-muted-foreground"}`} />}
+									<span className={`text-sm ${isSubItemActive ? "text-primary font-medium" : "text-slate-500 dark:text-zinc-400"}`}>
+										{subItem.title}
+									</span>
+									{subItem.tag && (
+										<Badge variant="secondary" className="text-muted-foreground ml-auto text-xs">
+											{subItem.tag}
+										</Badge>
+									)}
+								</div>
+							);
+							return (
+								<div key={subItem.title} data-testid={`sidebar-flyout-subitem-${subSlug}`} onClick={() => setFlyoutOpen(false)}>
+									{subItem.hasAccess === false ? (
+										<div
+											data-testid={`sidebar-subitem-disabled-${subSlug}`}
+											className="text-muted-foreground hover:bg-destructive/5 flex h-7 cursor-not-allowed items-center rounded-sm px-2"
+										>
+											{inner}
+										</div>
+									) : (
+										<Link
+											to={href}
+											preload="intent"
+											data-testid={`sidebar-subitem-link-${subSlug}`}
+											className={`flex h-7 items-center rounded-sm px-2 ${isSubItemActive ? "bg-sidebar-accent" : "hover:bg-sidebar-accent"}`}
+										>
+											{inner}
+										</Link>
+									)}
+								</div>
+							);
+						})}
+					</PopoverContent>
+				</Popover>
+			) : (
+				menuButton
+			)}
 			{hasSubItems && isExpanded && (
 				<SidebarMenuSub className="border-sidebar-border mt-1 ml-4 space-y-0.5 border-l pl-2">
 					{item.subItems?.map((subItem: SidebarItem) => {
-						const subItemHref = getSidebarItemHref(subItem);
+						const baseHref = getSidebarItemHref(subItem);
+						const subItemHref = preserveTimeFilters(baseHref, subItem.url, pathname, search);
 						// For query param based subitems, check if tab matches
 						const isSubItemActive = subItem.queryParam ? pathname === subItem.url : isRouteMatch(subItem.url);
-						const isSubItemHighlighted = highlightedUrl === subItemHref;
+						const isSubItemHighlighted = highlightedUrl ? subItemHref.startsWith(highlightedUrl) : false;
 						const SubItemIcon = subItem.icon;
 						const subItemClassName = `h-7 cursor-pointer rounded-sm px-2 transition-all duration-200 ${
 							isSubItemHighlighted
@@ -324,12 +433,21 @@ const SidebarItemView = ({
 						return (
 							<SidebarMenuSubItem key={subItem.title}>
 								{subItem.hasAccess === false ? (
-									<SidebarMenuSubButton data-nav-url={subItemHref} className={subItemClassName}>
+									<SidebarMenuSubButton
+										data-nav-url={subItemHref}
+										data-testid={`sidebar-subitem-disabled-${slug(subItem.title)}`}
+										className={subItemClassName}
+									>
 										{subInner}
 									</SidebarMenuSubButton>
 								) : (
 									<SidebarMenuSubButton asChild className={subItemClassName}>
-										<Link to={subItemHref as any} preload="intent" data-nav-url={subItemHref}>
+										<Link
+											to={subItemHref}
+											preload="intent"
+											data-nav-url={subItemHref}
+											data-testid={`sidebar-subitem-link-${slug(subItem.title)}`}
+										>
 											{subInner}
 										</Link>
 									</SidebarMenuSubButton>
@@ -379,53 +497,105 @@ const compareVersions = (v1: string, v2: string): number => {
 		if (prereleaseNum1 > prereleaseNum2) return 1;
 		if (prereleaseNum1 < prereleaseNum2) return -1;
 	}
-
 	return 0;
 };
 
 export default function AppSidebar() {
 	const pathname = useLocation({ select: (l) => l.pathname });
+	const search = useLocation({ select: (l) => l.searchStr ?? "" });
 	const tsNavigate = useNavigate();
 	// Wrapper that accepts arbitrary string URLs (TanStack Router's `to` is
 	// strictly typed, but our sidebar items come from a runtime config).
-	const navigate = useCallback((url: string) => tsNavigate({ to: url as any }), [tsNavigate]);
+	const navigate = useCallback((url: string) => tsNavigate({ to: url as string }), [tsNavigate]);
+	const { state: sidebarState, isMobile, toggleSidebar } = useSidebar();
 	const [mounted, setMounted] = useState(false);
 	const [expandedItems, setExpandedItems] = useState<Set<string>>(new Set());
-	const [areCardsEmpty, setAreCardsEmpty] = useState(false);
-	const [userPopoverOpen, setUserPopoverOpen] = useState(false);
 	const [searchQuery, setSearchQuery] = useState("");
 	const [focusedIndex, setFocusedIndex] = useState(-1);
 	const searchInputRef = useRef<HTMLInputElement>(null);
-	const [cookies, setCookie] = useCookies([PRODUCTION_SETUP_DISMISSED_COOKIE]);
+	const [cookies, setCookie, removeCookie] = useCookies([
+		PRODUCTION_SETUP_DISMISSED_COOKIE,
+		HIDDEN_UNTIL_NAV_COOKIE,
+		REMIND_LATER_COOKIE,
+		ONBOARDING_CARD_DISMISSED_COOKIE,
+	]);
 	const isProductionSetupDismissed = !!cookies[PRODUCTION_SETUP_DISMISSED_COOKIE];
+	const isOnboardingCardDismissed = !!cookies[ONBOARDING_CARD_DISMISSED_COOKIE];
 	const { data: latestRelease } = useGetLatestReleaseQuery(undefined, {
 		skip: !mounted, // Only fetch after component is mounted
 	});
 	const hasLogsAccess = useRbac(RbacResource.Logs, RbacOperation.View);
 	const hasObservabilityAccess = useRbac(RbacResource.Observability, RbacOperation.View);
+	// Alerting is currently surfaced under the existing governance permission
+	// until enterprise alerting gets its own RBAC resource.
+	const hasAlertingAccess = useRbac(RbacResource.Governance, RbacOperation.View);
+	const hasDashboardAccess = useRbac(RbacResource.Dashboard, RbacOperation.View);
 	const hasModelProvidersAccess = useRbac(RbacResource.ModelProvider, RbacOperation.View);
 	const hasMCPGatewayAccess = useRbac(RbacResource.MCPGateway, RbacOperation.View);
+	const hasMCPToolGroupsAccess = useRbac(RbacResource.MCPToolGroups, RbacOperation.View);
+	const hasMCPLogsAccess = useRbac(RbacResource.MCPLogs, RbacOperation.View);
 	const hasPluginsAccess = useRbac(RbacResource.Plugins, RbacOperation.View);
 	const hasUsersAccess = useRbac(RbacResource.Users, RbacOperation.View);
 	const hasUserProvisioningAccess = useRbac(RbacResource.UserProvisioning, RbacOperation.View);
 	const hasAuditLogsAccess = useRbac(RbacResource.AuditLogs, RbacOperation.View);
 	const hasCustomersAccess = useRbac(RbacResource.Customers, RbacOperation.View);
 	const hasTeamsAccess = useRbac(RbacResource.Teams, RbacOperation.View);
-	const hasBusinessUnitsAccess = useRbac(RbacResource.Governance, RbacOperation.View);
+	const hasBusinessUnitsAccess = useRbac(RbacResource.UserProvisioning, RbacOperation.View);
 	const hasRbacAccess = useRbac(RbacResource.RBAC, RbacOperation.View);
 	const hasVirtualKeysAccess = useRbac(RbacResource.VirtualKeys, RbacOperation.View);
-	const hasGovernanceAccess = useRbac(RbacResource.Governance, RbacOperation.View);
+	const hasGovernanceLegacyAccess = useRbac(RbacResource.Governance, RbacOperation.View);
 	const hasRoutingRulesAccess = useRbac(RbacResource.RoutingRules, RbacOperation.View);
 	const hasGuardrailsProvidersAccess = useRbac(RbacResource.GuardrailsProviders, RbacOperation.View);
 	const hasGuardrailsConfigAccess = useRbac(RbacResource.GuardrailsConfig, RbacOperation.View);
+	const hasCircuitBreakerAccess = useRbac(RbacResource.CircuitBreaker, RbacOperation.View);
 	const hasClusterConfigAccess = useRbac(RbacResource.Cluster, RbacOperation.View);
 	const isAdaptiveRoutingAllowed = useRbac(RbacResource.AdaptiveRouter, RbacOperation.View);
 	const hasSettingsAccess = useRbac(RbacResource.Settings, RbacOperation.View);
+	const hasFeatureFlagsAccess = useRbac(RbacResource.FeatureFlags, RbacOperation.View);
+	const hasAPIKeyAccess = useRbac(RbacResource.APIKeys, RbacOperation.View);
 	const hasPromptRepositoryAccess = useRbac(RbacResource.PromptRepository, RbacOperation.View);
-	const hasPromptDeploymentStrategyAccess = useRbac(RbacResource.PromptDeploymentStrategy, RbacOperation.View);
+	const hasSkillsRepositoryAccess = useRbac(RbacResource.SkillsRepository, RbacOperation.View);
+	const hasDevicesAccess = useRbac(RbacResource.Devices, RbacOperation.View);
+	const hasInventoryAccess = useRbac(RbacResource.Inventory, RbacOperation.View);
+	const hasEdgeConfigAccess = useRbac(RbacResource.EdgeConfig, RbacOperation.View);
+	const hasAnyEdgeControlAccess = hasDevicesAccess || hasInventoryAccess || hasEdgeConfigAccess;
 	const hasAccessProfilesAccess = useRbac(RbacResource.AccessProfiles, RbacOperation.View);
+	const hasAnyGovernanceAccess =
+		hasVirtualKeysAccess ||
+		hasTeamsAccess ||
+		hasUsersAccess ||
+		hasCustomersAccess ||
+		hasBusinessUnitsAccess ||
+		hasRbacAccess ||
+		hasAccessProfilesAccess ||
+		hasGovernanceLegacyAccess;
 	const { data: coreConfig } = useGetCoreConfigQuery({});
 	const isDbConnected = coreConfig?.is_db_connected ?? false;
+	const envLabel = coreConfig?.env_label ?? null;
+
+	// Same completion logic the floating OnboardingWidget uses — shared so the
+	// two surfaces can't disagree on what counts as "done".
+	const {
+		steps: onboardingSteps,
+		skippedIds: onboardingSkippedIds,
+		checklistReady: onboardingChecklistReady,
+		isDismissedForAll: isOnboardingDismissedForAll,
+	} = useOnboardingChecklist({ skip: !isDbConnected });
+	const onboardingDoneCount = onboardingSteps.filter((step) => step.complete || onboardingSkippedIds.includes(step.id)).length;
+	const isOnboardingIncomplete = onboardingChecklistReady && onboardingDoneCount < onboardingSteps.length;
+	// The widget itself hides via these two cookies (X close / "Remind me
+	// later"); "I accept the risk - hide for everyone" is a deliberate
+	// permanent opt-out and should not resurrect this card.
+	const showOnboardingResumeCard =
+		isDbConnected &&
+		isOnboardingIncomplete &&
+		!isOnboardingDismissedForAll &&
+		!isOnboardingCardDismissed &&
+		(!!cookies[HIDDEN_UNTIL_NAV_COOKIE] || !!cookies[REMIND_LATER_COOKIE]);
+	const handleResumeOnboarding = useCallback(() => {
+		removeCookie(HIDDEN_UNTIL_NAV_COOKIE, { path: "/" });
+		removeCookie(REMIND_LATER_COOKIE, { path: "/" });
+	}, [removeCookie]);
 
 	const items = useMemo(
 		() => [
@@ -441,7 +611,7 @@ export default function AppSidebar() {
 						url: "/workspace/dashboard",
 						icon: ChartColumnBig,
 						description: "Dashboard",
-						hasAccess: hasObservabilityAccess,
+						hasAccess: hasDashboardAccess,
 					},
 					{
 						title: "LLM Logs",
@@ -455,7 +625,7 @@ export default function AppSidebar() {
 						url: "/workspace/mcp-logs",
 						icon: MCPIcon,
 						description: "MCP tool execution logs",
-						hasAccess: hasLogsAccess,
+						hasAccess: hasMCPLogsAccess,
 					},
 					{
 						title: "Connectors",
@@ -498,8 +668,8 @@ export default function AppSidebar() {
 						title: "Budgets & Limits",
 						url: "/workspace/model-limits",
 						icon: Wallet,
-						description: "Model limits",
-						hasAccess: hasGovernanceAccess,
+						description: "Budgets and rate limits",
+						hasAccess: hasGovernanceLegacyAccess,
 					},
 					{
 						title: "Routing Rules",
@@ -507,6 +677,20 @@ export default function AppSidebar() {
 						icon: Network,
 						description: "Intelligent routing rules",
 						hasAccess: hasRoutingRulesAccess,
+					},
+					{
+						title: "Complexity Router",
+						url: "/workspace/complexity-router",
+						icon: GitCompareArrows,
+						description: "Complexity tier routing",
+						hasAccess: hasRoutingRulesAccess,
+					},
+					{
+						title: "Circuit Breaker",
+						url: "/workspace/circuit-breaker",
+						icon: CircuitBoard,
+						description: "Automatic fallback when primary endpoints fail",
+						hasAccess: hasCircuitBreakerAccess,
 					},
 					{
 						title: "Pricing Overrides",
@@ -529,7 +713,7 @@ export default function AppSidebar() {
 				icon: MCPIcon,
 				description: "MCP configuration",
 				url: "/workspace/mcp-gateway",
-				hasAccess: hasMCPGatewayAccess,
+				hasAccess: hasMCPGatewayAccess || hasMCPToolGroupsAccess,
 				subItems: [
 					{
 						title: "MCP Catalog",
@@ -539,17 +723,31 @@ export default function AppSidebar() {
 						hasAccess: hasMCPGatewayAccess,
 					},
 					{
+						title: "MCP Library",
+						url: "/workspace/mcp-registry/library",
+						icon: Boxes,
+						description: "Install curated MCP servers",
+						hasAccess: hasMCPGatewayAccess,
+					},
+					{
 						title: "Tool Groups",
 						url: "/workspace/mcp-tool-groups",
 						icon: ToolCase,
 						description: "Tool Groups",
+						hasAccess: hasMCPToolGroupsAccess,
+					},
+					{
+						title: "Auth Sessions",
+						url: "/workspace/mcp-sessions",
+						icon: KeyRound,
+						description: "Per-user OAuth sessions",
 						hasAccess: hasMCPGatewayAccess,
 					},
 					{
-						title: "Auth Config",
-						url: "/workspace/mcp-auth-config",
-						icon: ShieldUser,
-						description: "MCP auth config",
+						title: "OAuth Grants",
+						url: "/workspace/oauth-grants",
+						icon: ShieldCheck,
+						description: "Downstream OAuth grants",
 						hasAccess: hasMCPGatewayAccess,
 					},
 					{
@@ -569,11 +767,41 @@ export default function AppSidebar() {
 				hasAccess: hasPluginsAccess,
 			},
 			{
+				title: "Alerting",
+				url: "/workspace/alerting",
+				icon: Siren,
+				description: "Manage alert channels, rules, and history",
+				hasAccess: hasAlertingAccess,
+				subItems: [
+					{
+						title: "Channels",
+						url: "/workspace/alerting/channels",
+						icon: Megaphone,
+						description: "Configure notification channels",
+						hasAccess: hasAlertingAccess,
+					},
+					{
+						title: "Rules",
+						url: "/workspace/alerting/rules",
+						icon: Gavel,
+						description: "Define alerting rules",
+						hasAccess: hasAlertingAccess,
+					},
+					{
+						title: "History",
+						url: "/workspace/alerting/history",
+						icon: History,
+						description: "Review alert delivery history",
+						hasAccess: hasAlertingAccess,
+					},
+				],
+			},
+			{
 				title: "Governance",
 				url: "/workspace/governance",
 				icon: Landmark,
 				description: "Virtual keys, users, teams, customers & roles",
-				hasAccess: hasGovernanceAccess,
+				hasAccess: hasAnyGovernanceAccess,
 				subItems: [
 					{
 						title: "Virtual Keys",
@@ -664,6 +892,43 @@ export default function AppSidebar() {
 				],
 			},
 			{
+				title: "Webhooks",
+				url: "/workspace/webhooks",
+				icon: Webhook,
+				description: "Async job webhook endpoints",
+				hasAccess: hasGovernanceLegacyAccess,
+			},
+			{
+				title: "Edge Control",
+				icon: Hexagon,
+				description: "Edge device management",
+				url: "/workspace/edge-control",
+				hasAccess: hasAnyEdgeControlAccess,
+				subItems: [
+					{
+						title: "Devices",
+						url: "/workspace/edge-control/devices",
+						icon: LaptopMinimalCheck,
+						description: "Manage edge devices",
+						hasAccess: hasDevicesAccess,
+					},
+					{
+						title: "Approvals",
+						url: "/workspace/edge-control/inventory",
+						icon: BadgeCheck,
+						description: "Approve apps and MCP servers",
+						hasAccess: hasInventoryAccess,
+					},
+					{
+						title: "Edge Settings",
+						url: "/workspace/edge-control/config",
+						icon: Settings,
+						description: "Edge settings",
+						hasAccess: hasEdgeConfigAccess,
+					},
+				],
+			},
+			{
 				title: "Cluster Config",
 				url: "/workspace/cluster",
 				icon: Network,
@@ -674,8 +939,24 @@ export default function AppSidebar() {
 				title: "Adaptive Routing",
 				url: "/workspace/adaptive-routing",
 				icon: Shuffle,
-				description: "Manage adaptive load balancer",
+				description: "Manage adaptive routing",
 				hasAccess: isAdaptiveRoutingAllowed,
+				subItems: [
+					{
+						title: "Dashboard",
+						url: "/workspace/adaptive-routing",
+						icon: ChartColumnBig,
+						description: "Adaptive routing metrics",
+						hasAccess: isAdaptiveRoutingAllowed,
+					},
+					{
+						title: "Settings",
+						url: "/workspace/adaptive-routing/settings",
+						icon: Settings,
+						description: "Adaptive routing settings",
+						hasAccess: isAdaptiveRoutingAllowed,
+					},
+				],
 			},
 			...(isDbConnected
 				? [
@@ -685,18 +966,16 @@ export default function AppSidebar() {
 							icon: FolderGit,
 							description: "Prompt repository",
 							hasAccess: hasPromptRepositoryAccess,
-							tag: "Beta",
+						},
+						{
+							title: "Skills Repository",
+							url: "/workspace/skills-repo",
+							icon: BookOpenText,
+							description: "Skills repository",
+							hasAccess: hasSkillsRepositoryAccess,
 						},
 					]
 				: []),
-			{
-				title: "Evals",
-				url: "https://www.getmaxim.ai",
-				icon: FlaskConical,
-				isExternal: true,
-				description: "Evaluations",
-				hasAccess: true,
-			},
 			{
 				title: "Settings",
 				url: "/workspace/config",
@@ -748,7 +1027,7 @@ export default function AppSidebar() {
 						url: "/workspace/config/api-keys",
 						icon: KeyRound,
 						description: "API keys management",
-						hasAccess: hasSettingsAccess,
+						hasAccess: hasAPIKeyAccess,
 					},
 					{
 						title: "Performance Tuning",
@@ -757,14 +1036,44 @@ export default function AppSidebar() {
 						description: "Performance tuning settings",
 						hasAccess: hasSettingsAccess,
 					},
+					{
+						title: "Feature Flags",
+						url: "/workspace/config/feature-flags",
+						icon: Flag,
+						description: "Toggle feature flags",
+						hasAccess: hasFeatureFlagsAccess,
+					},
+					...(IS_ENTERPRISE
+						? [
+								{
+									title: "Branding",
+									url: "/workspace/config/branding",
+									icon: Palette,
+									description: "Custom logo and icon",
+									hasAccess: hasSettingsAccess,
+								},
+								{
+									title: "License Info",
+									url: "/workspace/config/license",
+									icon: BadgeInfo,
+									description: "Enterprise license information",
+									hasAccess: hasSettingsAccess,
+								},
+							]
+						: []),
 				],
 			},
 		],
 		[
 			hasLogsAccess,
+			hasAPIKeyAccess,
 			hasObservabilityAccess,
+			hasAlertingAccess,
+			hasDashboardAccess,
 			hasModelProvidersAccess,
 			hasMCPGatewayAccess,
+			hasMCPToolGroupsAccess,
+			hasMCPLogsAccess,
 			hasPluginsAccess,
 			hasUsersAccess,
 			hasUserProvisioningAccess,
@@ -774,25 +1083,47 @@ export default function AppSidebar() {
 			hasBusinessUnitsAccess,
 			hasRbacAccess,
 			hasVirtualKeysAccess,
-			hasGovernanceAccess,
+			hasGovernanceLegacyAccess,
+			hasAnyGovernanceAccess,
 			hasRoutingRulesAccess,
 			hasGuardrailsProvidersAccess,
 			hasGuardrailsConfigAccess,
+			hasCircuitBreakerAccess,
 			hasClusterConfigAccess,
 			isAdaptiveRoutingAllowed,
 			hasSettingsAccess,
 			hasPromptRepositoryAccess,
-			hasPromptDeploymentStrategyAccess,
+			hasSkillsRepositoryAccess,
 			hasAccessProfilesAccess,
+			hasFeatureFlagsAccess,
+			hasDevicesAccess,
+			hasInventoryAccess,
+			hasEdgeConfigAccess,
+			hasAnyEdgeControlAccess,
 			isDbConnected,
 		],
 	);
 
+	const accessibleItems: SidebarItem[] = useMemo(() => {
+		return items
+			.map((item) => {
+				const hadSubItems = !!item.subItems?.length;
+				if (hadSubItems) {
+					const visibleSubItems = item.subItems!.filter((sub) => sub.hasAccess !== false);
+					if (visibleSubItems.length === 0) return null;
+					return { ...item, subItems: visibleSubItems, hasAccess: true };
+				}
+				if (item.hasAccess === false) return null;
+				return item;
+			})
+			.filter(Boolean) as SidebarItem[];
+	}, [items]);
+
 	const filteredItems: SidebarItem[] = useMemo(() => {
 		const query = searchQuery.trim().toLowerCase();
-		if (!query) return items;
+		if (!query) return accessibleItems;
 
-		return items
+		return accessibleItems
 			.map((item) => {
 				const parentMatches = item.title.toLowerCase().includes(query);
 				if (parentMatches) return item;
@@ -806,22 +1137,10 @@ export default function AppSidebar() {
 				return null;
 			})
 			.filter(Boolean) as SidebarItem[];
-	}, [items, searchQuery]);
+	}, [accessibleItems, searchQuery]);
 
 	const { data: version } = useGetVersionQuery();
 	const { resolvedTheme } = useTheme();
-	const [logout] = useLogoutMutation();
-
-	// Get user info from localStorage (for enterprise SCIM OAuth)
-	const [userInfo, setUserInfo] = useState<UserInfo | null>(null);
-
-	useEffect(() => {
-		if (IS_ENTERPRISE) {
-			const info = getUserInfo();
-			setUserInfo(info);
-		}
-	}, []);
-
 	const showNewReleaseBanner = useMemo(() => {
 		if (IS_ENTERPRISE) return false;
 		if (latestRelease && version) {
@@ -829,7 +1148,6 @@ export default function AppSidebar() {
 		}
 		return false;
 	}, [latestRelease, version]);
-	const isAuthEnabled = coreConfig?.auth_config?.is_enabled || false;
 
 	useEffect(() => {
 		setMounted(true);
@@ -839,7 +1157,7 @@ export default function AppSidebar() {
 	useEffect(() => {
 		const newExpandedItems = new Set<string>();
 		const isRouteMatch = (url: string) => {
-			if (url === "/workspace/custom-pricing") return pathname === url;
+			if (url === "/workspace/custom-pricing" || url === "/workspace/adaptive-routing") return pathname === url;
 			return pathname.startsWith(url);
 		};
 		items.forEach((item) => {
@@ -889,7 +1207,12 @@ export default function AppSidebar() {
 
 	// Flat list of navigable items for keyboard navigation
 	const navigableItems = useMemo(() => {
-		const result: { title: string; url: string; queryParam?: string; isExternal?: boolean }[] = [];
+		const result: {
+			title: string;
+			url: string;
+			queryParam?: string;
+			isExternal?: boolean;
+		}[] = [];
 		for (const item of filteredItems) {
 			if (item.isExternal) {
 				if (item.hasAccess) result.push({ title: item.title, url: item.url, isExternal: true });
@@ -901,7 +1224,11 @@ export default function AppSidebar() {
 				if (searchQuery.trim() || expandedItems.has(item.title)) {
 					for (const sub of item.subItems!) {
 						if (sub.hasAccess === false) continue;
-						result.push({ title: sub.title, url: getSidebarItemHref(sub), queryParam: sub.queryParam });
+						result.push({
+							title: sub.title,
+							url: getSidebarItemHref(sub),
+							queryParam: sub.queryParam,
+						});
 					}
 				} else {
 					// Parent is collapsed - include parent as a toggle target
@@ -981,9 +1308,10 @@ export default function AppSidebar() {
 		return false;
 	};
 
-	// Always render the light theme version for SSR to avoid hydration mismatch
-	const logoSrc = mounted && resolvedTheme === "dark" ? "/bifrost-logo-dark.webp" : "/bifrost-logo.webp";
-	const iconSrc = mounted && resolvedTheme === "dark" ? "/bifrost-icon-dark.webp" : "/bifrost-icon.webp";
+	// Always render the light theme version for SSR to avoid hydration mismatch.
+	// On a custom branding deployment useBranding returns the customer's assets
+	// instead, which are theme-agnostic.
+	const { logoSrc, iconSrc, logoAlt } = useBranding(mounted && resolvedTheme === "dark");
 
 	const { isConnected: isWebSocketConnected } = useWebSocket();
 
@@ -1004,6 +1332,33 @@ export default function AppSidebar() {
 					</div>
 				),
 				dismissible: false,
+				variant: "warning" as const,
+			});
+		}
+		// Setup checklist dismissed (X / snoozed) while still incomplete —
+		// non-dismissible, same severity tier as restart-required.
+		if (showOnboardingResumeCard) {
+			const remainingSteps = onboardingSteps.length - onboardingDoneCount;
+			cards.push({
+				id: "onboarding-incomplete",
+				title: "Setup checklist incomplete",
+				description: (
+					<div className="flex h-full flex-col gap-2 text-xs text-amber-700 dark:text-amber-300/80">
+						<p>
+							{remainingSteps} setup step{remainingSteps === 1 ? "" : "s"} left. Not completing these steps keeps your Bifrost setup
+							vulnerable.
+						</p>
+						<button
+							type="button"
+							onClick={handleResumeOnboarding}
+							data-testid="onboarding-resume-btn"
+							className="text-primary mt-auto self-start pb-1 font-medium underline"
+						>
+							Resume setup
+						</button>
+					</div>
+				),
+				dismissible: true,
 				variant: "warning" as const,
 			});
 		}
@@ -1032,23 +1387,18 @@ export default function AppSidebar() {
 			cards.push(productionSetupHelpCard);
 		}
 		return cards;
-	}, [coreConfig?.restart_required, showNewReleaseBanner, latestRelease, newReleaseImage, isProductionSetupDismissed, mounted]);
-
-	// Reset areCardsEmpty when promoCards changes
-	useEffect(() => {
-		if (promoCards.length > 0) {
-			setAreCardsEmpty(false);
-		}
-	}, [promoCards]);
-
-	const hasPromoCards = promoCards.length > 0 && !areCardsEmpty;
-	// When cards are present: 13rem (header 3rem + bottom section ~10rem)
-	// When no cards: 8rem (header 3rem + bottom section without cards ~5rem)
-	const sidebarGroupHeight = hasPromoCards ? "h-[calc(100vh-13rem)]" : "h-[calc(100vh-8rem)]";
-
-	const handleCardsEmpty = () => {
-		setAreCardsEmpty(true);
-	};
+	}, [
+		coreConfig?.restart_required,
+		showNewReleaseBanner,
+		latestRelease,
+		newReleaseImage,
+		isProductionSetupDismissed,
+		mounted,
+		showOnboardingResumeCard,
+		onboardingSteps.length,
+		onboardingDoneCount,
+		handleResumeOnboarding,
+	]);
 
 	const handlePromoDismiss = useCallback(
 		(cardId: string) => {
@@ -1060,41 +1410,42 @@ export default function AppSidebar() {
 					expires: expiryDate,
 				});
 			}
+			if (cardId === "onboarding-incomplete") {
+				// If the widget itself is snoozed via "Remind me later", align the
+				// card's dismissal to that same date — otherwise the card would
+				// keep nagging on its own 1-day clock while the widget stays quiet
+				// for the full snooze period. Falls back to 1 day when the card is
+				// only up because of the widget's X close (no snooze date to match).
+				const remindAt = cookies[REMIND_LATER_COOKIE];
+				const remindAtDate = remindAt ? new Date(remindAt) : null;
+				const expiryDate = remindAtDate && !Number.isNaN(remindAtDate.getTime()) ? remindAtDate : new Date();
+				if (!remindAtDate || Number.isNaN(remindAtDate.getTime())) {
+					expiryDate.setDate(expiryDate.getDate() + 1);
+				}
+				setCookie(ONBOARDING_CARD_DISMISSED_COOKIE, "true", {
+					path: "/",
+					expires: expiryDate,
+				});
+			}
 		},
-		[setCookie],
+		[setCookie, cookies],
 	);
-
-	const handleLogout = async () => {
-		try {
-			setUserPopoverOpen(false);
-			await logout().unwrap();
-			navigate("/login");
-		} catch {
-			// Even if logout fails on server, redirect to login
-			navigate("/login");
-		}
-	};
-
-	const trialDaysRemaining = useMemo(() => {
-		if (IS_ENTERPRISE && TRIAL_EXPIRY) {
-			const daysRemaining = differenceInDays(new Date(TRIAL_EXPIRY), new Date());
-			return daysRemaining > 0 ? daysRemaining : 0;
-		}
-		return null;
-	}, []);
-
-	const { state: sidebarState, toggleSidebar } = useSidebar();
 
 	return (
 		<Sidebar collapsible="icon" className="overflow-y-clip border-none bg-transparent">
 			<SidebarHeader className="mt-1 ml-2 flex justify-between px-0 group-data-[collapsible=icon]:ml-0 group-data-[collapsible=icon]:h-auto">
 				{/* Expanded state: horizontal layout */}
-				<div className="flex h-10 w-full items-center justify-between px-1.5 group-data-[collapsible=icon]:hidden">
+				<div className="flex h-8 w-full items-center justify-between px-1.5 group-data-[collapsible=icon]:hidden">
 					<Link to="/workspace/logs" className="group flex items-center gap-2 pl-2">
-						<img className="h-[22px] w-auto" src={logoSrc} alt="Bifrost" width={70} height={70} />
+						{/* max-w caps an unusually wide uploaded logo so it cannot push the
+						    collapse button out of the header; object-contain preserves its
+						    aspect ratio within that box. */}
+						<img className="h-[22px] w-auto max-w-[150px] object-contain" src={logoSrc} alt={logoAlt} width={70} height={70} />
 					</Link>
 					<button
 						onClick={toggleSidebar}
+						type="button"
+						data-testid="sidebar-collapse-btn"
 						className="text-muted-foreground hover:text-foreground hover:bg-sidebar-accent flex h-7 w-7 items-center justify-center rounded-md transition-colors"
 						aria-label="Collapse sidebar"
 					>
@@ -1103,14 +1454,31 @@ export default function AppSidebar() {
 				</div>
 				{/* Collapsed state: vertical layout */}
 				<div
-					className="hidden w-full cursor-pointer flex-col items-center gap-2 py-2 group-data-[collapsible=icon]:flex"
+					className="hidden w-full cursor-pointer flex-col items-center gap-2 py-1 group-data-[collapsible=icon]:flex"
 					onClick={toggleSidebar}
 				>
-					<img className="h-[22px] w-auto" src={iconSrc} alt="Bifrost" width={22} height={22} />
+					<img className="size-[22px] object-contain" src={iconSrc} alt={logoAlt} width={22} height={22} />
 				</div>
 			</SidebarHeader>
-			<div className="mx-2 pb-1 group-data-[collapsible=icon]:hidden">
-				<div className="relative">
+			{envLabel && (
+				<div className="mx-2 -mt-1 mb-2">
+					{/* Expanded: full label text */}
+					<div className="flex items-center justify-center rounded-sm bg-amber-400/20 px-2 py-1 group-data-[collapsible=icon]:hidden">
+						<span className="font-mono text-[10px] font-semibold tracking-widest text-amber-700 dark:text-amber-400">{envLabel}</span>
+					</div>
+					{/* Collapsed: dot indicator */}
+					<div className="hidden justify-center group-data-[collapsible=icon]:flex">
+						<Tooltip>
+							<TooltipTrigger asChild>
+								<div className="h-1.5 w-1.5 rounded-full bg-amber-500 dark:bg-amber-400" />
+							</TooltipTrigger>
+							<TooltipContent side="right">{envLabel}</TooltipContent>
+						</Tooltip>
+					</div>
+				</div>
+			)}
+			<div className="mr-3 ml-2 pb-1 group-data-[collapsible=icon]:hidden">
+				<div className="dark:bg-card relative rounded-sm bg-white">
 					<Search className="text-muted-foreground absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2" />
 					<input
 						ref={searchInputRef}
@@ -1131,8 +1499,8 @@ export default function AppSidebar() {
 					</kbd>
 				</div>
 			</div>
-			<SidebarContent className="overflow-hidden pb-4">
-				<SidebarGroup className={`custom-scrollbar ${sidebarGroupHeight} overflow-scroll`}>
+			<SidebarContent className="overflow-hidden">
+				<SidebarGroup className="custom-scrollbar min-h-0 flex-1 overflow-y-auto pr-3">
 					<SidebarGroupContent>
 						<SidebarMenu className="space-y-0.5">
 							{filteredItems.map((item) => {
@@ -1149,7 +1517,8 @@ export default function AppSidebar() {
 										isExpanded={expandedItems.has(item.title)}
 										onToggle={() => toggleItem(item.title)}
 										pathname={pathname}
-										isSidebarCollapsed={sidebarState === "collapsed"}
+										search={search}
+										isSidebarCollapsed={!isMobile && sidebarState === "collapsed"}
 										expandSidebar={() => toggleSidebar()}
 										highlightedUrl={highlightedUrl}
 									/>
@@ -1158,84 +1527,28 @@ export default function AppSidebar() {
 						</SidebarMenu>
 					</SidebarGroupContent>
 				</SidebarGroup>
-				<div className="flex flex-col gap-4 px-3 group-data-[collapsible=icon]:px-1">
+				<div className="mt-auto flex flex-col gap-4 px-3 pb-3.5 group-data-[collapsible=icon]:px-1">
 					<div className="mx-1 group-data-[collapsible=icon]:hidden">
-						<PromoCardStack cards={promoCards} onCardsEmpty={handleCardsEmpty} onDismiss={handlePromoDismiss} />
+						<PromoCardStack cards={promoCards} onDismiss={handlePromoDismiss} />
 					</div>
-					<div className="flex flex-row">
-						<div className="mx-auto flex flex-row gap-4 group-data-[collapsible=icon]:flex-col group-data-[collapsible=icon]:gap-2">
-							{externalLinks.map((item, index) => (
-								<a
-									key={index}
-									href={item.url}
-									target="_blank"
-									rel="noopener noreferrer"
-									className="group flex w-full items-center justify-between"
-									title={item.title}
-								>
-									<div className="flex items-center space-x-3">
-										<item.icon
-											className="hover:text-primary text-muted-foreground h-5 w-5"
-											size={22}
-											weight="regular"
-											strokeWidth={item.strokeWidth}
-										/>
-									</div>
-								</a>
-							))}
-							<ThemeToggle />
-							{IS_ENTERPRISE && userInfo && (userInfo.name || userInfo.email) ? (
-								<Popover open={userPopoverOpen} onOpenChange={setUserPopoverOpen}>
-									<PopoverTrigger asChild>
-										<button
-											className="hover:text-primary text-muted-foreground flex cursor-pointer items-center space-x-3 p-0.5"
-											type="button"
-											aria-label="User menu"
-										>
-											<User className="hover:text-primary text-muted-foreground h-4 w-4" size={20} strokeWidth={2} />
-										</button>
-									</PopoverTrigger>
-									<PopoverContent side="top" align="start" className="w-56 p-0">
-										<div className="flex flex-col">
-											<div className="px-4 py-3">
-												<p className="text-sm font-medium">{userInfo.name || userInfo.email || "User"}</p>
-											</div>
-											<Separator />
-											<button
-												onClick={handleLogout}
-												className="hover:bg-accent hover:text-accent-foreground flex w-full items-center gap-2 px-4 py-2.5 text-left text-sm transition-colors"
-												type="button"
-											>
-												<LogOut className="h-4 w-4" strokeWidth={2} />
-												<span>Logout</span>
-											</button>
-										</div>
-									</PopoverContent>
-								</Popover>
-							) : isAuthEnabled && !IS_ENTERPRISE ? (
-								<div>
-									<button
-										className="hover:text-primary text-muted-foreground flex cursor-pointer items-center space-x-3 p-0.5"
-										onClick={handleLogout}
-										type="button"
-										aria-label="Logout"
-									>
-										<LogOut className="hover:text-primary text-muted-foreground h-4 w-4" size={20} strokeWidth={2} />
-									</button>
-								</div>
-							) : null}
-						</div>
-					</div>
-					<div className="mx-auto flex flex-col items-center gap-1 group-data-[collapsible=icon]:hidden">
-						<div className="font-mono text-xs">{version ?? ""}</div>
-						{trialDaysRemaining !== null && (
-							<div className={cn("text-xs", trialDaysRemaining < 3 ? "text-red-500" : "text-muted-foreground")}>
-								{trialDaysRemaining} {trialDaysRemaining === 1 ? "day" : "days"} remaining
-							</div>
-						)}
+					{/* Socials, theme toggle, the user/logout menu and the version string
+					    all moved to <Topbar>. All that remains here is the expand
+					    affordance for the collapsed rail, since the collapsed header
+					    doubles as the collapse target. */}
+					<div className="hidden w-full cursor-pointer flex-col items-center group-data-[collapsible=icon]:flex">
+						<button
+							onClick={toggleSidebar}
+							type="button"
+							data-testid="sidebar-expand-btn"
+							className="text-muted-foreground hover:text-foreground hover:bg-sidebar-accent flex cursor-pointer items-center justify-center rounded-md transition-colors"
+							aria-label="Expand sidebar"
+						>
+							<PanelLeftOpen className="h-4 w-4" />
+						</button>
 					</div>
 				</div>
 			</SidebarContent>
+			<PoweredByBifrost />
 		</Sidebar>
 	);
 }

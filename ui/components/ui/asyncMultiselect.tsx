@@ -64,10 +64,6 @@ const MultiValueRemoveWrapper = <T extends unknown = unknown>(props: MultiValueR
 	return components.MultiValueRemove(props) as React.ReactNode;
 };
 
-const ClearIndicatorWrapper = <T extends unknown = unknown>(props: ClearIndicatorProps<T, boolean, GroupBase<T>>): React.ReactNode => {
-	return components.ClearIndicator(props) as React.ReactNode;
-};
-
 const IndicatorSeparatorWrapper = <T extends unknown = unknown>(
 	props: IndicatorSeparatorProps<T, boolean, GroupBase<T>>,
 ): React.ReactNode => {
@@ -190,6 +186,10 @@ interface AsyncMultiSelectProps<T> {
 
 	/** callback function to be called when input value changes */
 	onInputChange?: (inputValue: string, actionMeta: { action: string }) => void;
+	/** called when the menu opens — e.g. to start fetching options lazily */
+	onMenuOpen?: () => void;
+	/** called when the menu closes */
+	onMenuClose?: () => void;
 	onKeyDown?: KeyboardEventHandler;
 
 	/** custom no options message */
@@ -407,9 +407,11 @@ export function AsyncMultiSelect<T>(props: AsyncMultiSelectProps<T>) {
 				}}
 				onMenuOpen={() => {
 					menuOpenRef.current = true;
+					props.onMenuOpen?.();
 				}}
 				onMenuClose={() => {
 					menuOpenRef.current = false;
+					props.onMenuClose?.();
 				}}
 				menuIsOpen={props.menuIsOpen}
 				noOptionsMessage={
@@ -419,7 +421,11 @@ export function AsyncMultiSelect<T>(props: AsyncMultiSelectProps<T>) {
 				}
 				inputValue={props.inputValue}
 				styles={{
-					menuPortal: (base) => ({ ...base, zIndex: 9999 }),
+					// react-remove-scroll (used by Radix Dialog/Sheet while open) sets
+					// `pointer-events: none` on body; a menu portaled to body inherits
+					// that and never gets it back, so force it here (same fix as the
+					// Sonner toaster override in globals.css).
+					menuPortal: (base) => ({ ...base, zIndex: 9999, pointerEvents: "auto" }),
 					control: (base) => ({ ...base, boxShadow: "none", minHeight: "32px" }),
 					multiValue: () => ({}),
 					multiValueLabel: () => ({}),
@@ -484,6 +490,7 @@ export function AsyncMultiSelect<T>(props: AsyncMultiSelectProps<T>) {
 				}}
 				inputId={props.inputId}
 				aria-labelledby={props.ariaLabelledBy}
+				data-testid={props["data-testid"]}
 				{...customOptionProps}
 				{...customDropdownIndicatorProps}
 				{...customComponentsProps}
@@ -596,7 +603,7 @@ function CustomDropdownIndicator<T>(
 	if (props.selectProps.hideDropdownIndicator) {
 		return null;
 	}
-	return <ChevronDown className="text-content-primary m-2 h-4 w-4 shrink-0 self-start opacity-50" />;
+	return <ChevronDown className="text-content-primary m-2 mt-2.5 h-4 w-4 shrink-0 self-start opacity-50" />;
 }
 
 function CustomMultiValueRemove<T>(props: MultiValueRemoveProps<Option<T>> & { selectProps: CustomComponentsProps }) {
@@ -652,7 +659,16 @@ function CustomClearIndicator<T>(props: ClearIndicatorProps<Option<T>> & { selec
 		return props.selectProps.clearIndicatorView(props);
 	}
 
-	return <ClearIndicatorWrapper {...props} />;
+	const parentTestId = (props.selectProps as { ["data-testid"]?: string })["data-testid"];
+	return (
+		<div
+			{...props.innerProps}
+			data-testid={parentTestId ? `${parentTestId}-clear-indicator-btn` : "multiselect-clear-indicator-btn"}
+			className="text-muted-foreground hover:text-foreground mt-1 flex cursor-pointer items-center px-1 transition-colors"
+		>
+			<XIcon className="h-3.5 w-3.5" />
+		</div>
+	);
 }
 
 function CustomIndicatorSeparator<T>(props: IndicatorSeparatorProps<Option<T>> & { selectProps: CustomComponentsProps }) {

@@ -11,10 +11,13 @@ export enum RbacResource {
 	Users = "Users",
 	Logs = "Logs",
 	Observability = "Observability",
+	Dashboard = "Dashboard",
 	VirtualKeys = "VirtualKeys",
 	ModelProvider = "ModelProvider",
 	Plugins = "Plugins",
 	MCPGateway = "MCPGateway",
+	MCPToolGroups = "MCPToolGroups",
+	MCPLogs = "MCPLogs",
 	AdaptiveRouter = "AdaptiveRouter",
 	AuditLogs = "AuditLogs",
 	Customers = "Customers",
@@ -22,10 +25,19 @@ export enum RbacResource {
 	RBAC = "RBAC",
 	Governance = "Governance",
 	RoutingRules = "RoutingRules",
-	PIIRedactor = "PIIRedactor",
 	PromptRepository = "PromptRepository",
 	PromptDeploymentStrategy = "PromptDeploymentStrategy",
 	AccessProfiles = "AccessProfiles",
+	APIKeys = "APIKeys",
+	Inference = "Inference",
+	Metrics = "Metrics",
+	FeatureFlags = "FeatureFlags",
+	CircuitBreaker = "CircuitBreaker",
+	Devices = "Devices",
+	Inventory = "Inventory",
+	EdgeConfig = "EdgeConfig",
+	SkillsRepository = "SkillsRepository",
+	Notifications = "Notifications",
 }
 
 // RBAC Operation Names (must match backend definitions)
@@ -35,6 +47,7 @@ export enum RbacOperation {
 	Create = "Create",
 	Update = "Update",
 	Delete = "Delete",
+	Reveal = "Reveal",
 	Download = "Download",
 }
 

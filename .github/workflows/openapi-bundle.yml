@@ -7,10 +7,6 @@ on:
       - ".github/workflows/openapi-bundle.yml"
       - "docs/openapi/**"
       - "!docs/openapi/openapi.json"
-  pull_request:
-    paths:
-      - "docs/openapi/**"
-      - "!docs/openapi/openapi.json"
 
 permissions:
   contents: write
@@ -21,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Harden Runner
-        uses: step-security/harden-runner@fa2e9d605c4eeb9fcad4c99c224cee0c6c7f3594 # v2.16.0
+        uses: step-security/harden-runner@fe104658747b27e96e4f7e80cd0a94068e53901d # v2.16.1
         with:
           egress-policy: block
           allowed-endpoints: >
@@ -44,8 +40,12 @@ jobs:
           git config user.name "GitHub Actions Bot"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
+      # Hash-pinned rather than a bare `pip install pyyaml`: this job holds
+      # contents: write and pushes a commit, so an unverified install here runs
+      # attacker-controlled code with push access. Shares the pin file with
+      # workflow-lint.yml.
       - name: Install dependencies
-        run: pip install pyyaml
+        run: pip install --require-hashes -r .github/workflows/requirements/pyyaml.txt
 
       - name: Bundle OpenAPI spec
         working-directory: ./docs/openapi
@@ -61,5 +61,5 @@ jobs:
             echo "No changes to commit"
             exit 0
           fi
-          git commit -m "chore: regenerate openapi.json --skip-pipeline"
+          git commit -m "chore: regenerate openapi.json --skip-ci"
           git push origin "$CURRENT_BRANCH"

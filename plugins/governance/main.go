@@ -6,18 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
-	"net/url"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/bytedance/sonic"
 	"github.com/google/uuid"
 	bifrost "github.com/maximhq/bifrost/core"
-	"github.com/maximhq/bifrost/core/network"
-	"github.com/maximhq/bifrost/core/providers/gemini"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/batchaccounting"
 	"github.com/maximhq/bifrost/framework/configstore"
 	configstoreTables "github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/mcpcatalog"
@@ -39,7 +36,6 @@ type Config struct {
 	RequiredHeaders       *[]string `json:"required_headers"` // Pointer to live config slice; changes are reflected immediately without restart
 	IsEnterprise          bool      `json:"is_enterprise"`
 	DisableAutoToolInject *bool     `json:"disable_auto_tool_inject"`
-	RoutingChainMaxDepth  *int      `json:"routing_chain_max_depth"` // Pointer to live config value; changes are reflected immediately without restart
 }
 
 type InMemoryStore interface {
@@ -58,6 +54,12 @@ type BaseGovernancePlugin interface {
 	PostMCPHook(ctx *schemas.BifrostContext, resp *schemas.BifrostMCPResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostMCPResponse, *schemas.BifrostError, error)
 	Cleanup() error
 	GetGovernanceStore() GovernanceStore
+	// Routing collaboration: the routing plugin calls these after evaluating routing rules,
+	// so the allowlist and the load balancer both act on the post-rule provider/model.
+	GetVirtualKey(ctx context.Context, vkValue string) (*configstoreTables.TableVirtualKey, bool)
+	GetBudgetAndRateLimitStatus(ctx context.Context, model string, provider schemas.ModelProvider, vk *configstoreTables.TableVirtualKey, budgetBaselines map[string]float64, tokenBaselines map[string]int64, requestBaselines map[string]int64) *BudgetAndRateLimitStatus
+	PublishRoutingAllowlist(ctx *schemas.BifrostContext, virtualKey *configstoreTables.TableVirtualKey, modelStr string)
+	LoadBalanceProvider(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, virtualKey *configstoreTables.TableVirtualKey) error
 }
 
 // GovernancePlugin implements the main governance plugin with hierarchical budget system
@@ -71,7 +73,6 @@ type GovernancePlugin struct {
 	store    GovernanceStore // Pure data access layer
 	resolver *BudgetResolver // Pure decision engine for hierarchical governance
 	tracker  *UsageTracker   // Business logic owner (updates, resets, persistence)
-	engine   *RoutingEngine  // Routing engine for dynamic routing
 
 	// Dependencies
 	configStore  configstore.ConfigStore
@@ -153,22 +154,18 @@ func Init(
 	var isVkMandatory *bool
 	var requiredHeaders *[]string
 	var disableAutoToolInject *bool
-	var routingChainMaxDepth *int
 	if config != nil {
 		isVkMandatory = config.IsVkMandatory
 		requiredHeaders = config.RequiredHeaders
 		disableAutoToolInject = config.DisableAutoToolInject
-		routingChainMaxDepth = config.RoutingChainMaxDepth
-	}
-	if routingChainMaxDepth == nil {
-		defaultDepth := DefaultRoutingChainMaxDepth
-		routingChainMaxDepth = &defaultDepth
 	}
 
+	newStoreStart := time.Now()
 	governanceStore, err := NewLocalGovernanceStore(ctx, logger, configStore, governanceConfig, modelCatalog)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize governance store: %w", err)
 	}
+	logger.Info("[startup-timing] NewLocalGovernanceStore took %v", time.Since(newStoreStart))
 	// Initialize components in dependency order with fixed, optimal settings
 	// Resolver (pure decision engine for hierarchical governance, depends only on store)
 	resolver := NewBudgetResolver(governanceStore, modelCatalog, logger, inMemoryStore)
@@ -186,10 +183,12 @@ func Init(
 		} else {
 			// Acquire the lock
 			lockAcquired := true
+			lockWaitStart := time.Now()
 			if err := lock.LockWithRetry(ctx, 10); err != nil {
 				logger.Warn("failed to acquire governance startup reset lock, skipping startup reset: %v", err)
 				lockAcquired = false
 			}
+			logger.Info("[startup-timing] governance_startup_reset lock acquisition took %v (acquired=%t)", time.Since(lockWaitStart), lockAcquired)
 			// Only run startup resets if we successfully acquired the lock
 			if lockAcquired {
 				defer func() {
@@ -197,18 +196,14 @@ func Init(
 						logger.Warn("failed to release governance startup reset lock: %v", err)
 					}
 				}()
+				resetStart := time.Now()
 				if err := tracker.PerformStartupResets(ctx); err != nil {
 					logger.Warn("startup reset failed: %v", err)
 					// Continue initialization even if startup reset fails (non-critical)
 				}
+				logger.Info("[startup-timing] PerformStartupResets took %v", time.Since(resetStart))
 			}
 		}
-	}
-
-	// 5. Routing engine (dynamically routing requests based on routing rules)
-	engine, err := NewRoutingEngine(governanceStore, logger, routingChainMaxDepth)
-	if err != nil {
-		return nil, fmt.Errorf("failed to initialize routing engine: %w", err)
 	}
 
 	ctx, cancelFunc := context.WithCancel(ctx)
@@ -218,7 +213,6 @@ func Init(
 		store:                 governanceStore,
 		resolver:              resolver,
 		tracker:               tracker,
-		engine:                engine,
 		configStore:           configStore,
 		modelCatalog:          modelCatalog,
 		mcpCatalog:            mcpCatalog,
@@ -271,23 +265,13 @@ func InitFromStore(
 	var isVkMandatory *bool
 	var requiredHeaders *[]string
 	var disableAutoToolInject *bool
-	var routingChainMaxDepth *int
 	if config != nil {
 		isVkMandatory = config.IsVkMandatory
 		requiredHeaders = config.RequiredHeaders
 		disableAutoToolInject = config.DisableAutoToolInject
-		routingChainMaxDepth = config.RoutingChainMaxDepth
-	}
-	if routingChainMaxDepth == nil {
-		defaultDepth := DefaultRoutingChainMaxDepth
-		routingChainMaxDepth = &defaultDepth
 	}
 	resolver := NewBudgetResolver(governanceStore, modelCatalog, logger, inMemoryStore)
 	tracker := NewUsageTracker(ctx, governanceStore, resolver, configStore, logger)
-	engine, err := NewRoutingEngine(governanceStore, logger, routingChainMaxDepth)
-	if err != nil {
-		return nil, fmt.Errorf("failed to initialize routing engine: %w", err)
-	}
 	// Perform startup reset check for any expired limits from downtime
 	// Use distributed lock to prevent race condition when multiple instances boot simultaneously
 	if configStore != nil {
@@ -312,7 +296,6 @@ func InitFromStore(
 		store:                 governanceStore,
 		resolver:              resolver,
 		tracker:               tracker,
-		engine:                engine,
 		configStore:           configStore,
 		modelCatalog:          modelCatalog,
 		mcpCatalog:            mcpCatalog,
@@ -339,232 +322,18 @@ func (p *GovernancePlugin) UpdateEnforceAuthOnInference(enforceAuthOnInference b
 	p.isVkMandatory = new(enforceAuthOnInference)
 }
 
-// HTTPTransportPreHook intercepts requests before they are processed (governance decision point)
-// It modifies the request in-place and returns nil to continue, or an HTTPResponse to short-circuit.
-// Optimized to skip unnecessary operations: only unmarshals/marshals when needed
-func (p *GovernancePlugin) HTTPTransportPreHook(ctx *schemas.BifrostContext, req *schemas.HTTPRequest) (*schemas.HTTPResponse, error) {
-	virtualKeyValue := parseVirtualKeyFromHTTPRequest(req)
-	hasRoutingRules := p.store.HasRoutingRules(ctx)
-
-	// If no virtual key and no routing rules configured, skip all processing
-	if virtualKeyValue == nil && !hasRoutingRules {
-		return nil, nil
-	}
-
-	// If no body, check if large payload mode is active for read-only governance
-	if len(req.Body) == 0 {
-		isLargePayload, _ := ctx.Value(schemas.BifrostContextKeyLargePayloadMode).(bool)
-		if !isLargePayload {
-			return nil, nil
-		}
-		return p.governLargePayload(ctx, req, virtualKeyValue, hasRoutingRules)
-	}
-
-	// Only unmarshal if we have VK or routing rules
-	var payload map[string]any
-	var virtualKey *configstoreTables.TableVirtualKey
-	var ok bool
-	var needsMarshal bool
-
-	contentType := req.CaseInsensitiveHeaderLookup("Content-Type")
-	lowerCT := strings.ToLower(contentType)
-	// Strip parameters (e.g., "; charset=utf-8") for clean media type comparison
-	mediaType := lowerCT
-	if idx := strings.IndexByte(mediaType, ';'); idx >= 0 {
-		mediaType = strings.TrimSpace(mediaType[:idx])
-	}
-	isMultipart := strings.HasPrefix(mediaType, "multipart/form-data")
-	isJSON := mediaType == "" || mediaType == "application/json" || strings.HasSuffix(mediaType, "+json")
-
-	if !isMultipart && !isJSON {
-		// Non-parseable body (e.g., application/sdp for WebRTC signaling) — skip governance
-		return nil, nil
-	}
-
-	var err error
-	if isMultipart {
-		payload, err = network.ParseMultipartFormFields(contentType, req.Body)
-		if err != nil {
-			p.logger.Warn("failed to parse multipart form in governance plugin: %v", err)
-			return nil, nil
-		}
-	} else {
-		err = sonic.Unmarshal(req.Body, &payload)
-		if err != nil {
-			p.logger.Error("failed to unmarshal request body: %v", err)
-			return nil, nil
-		}
-	}
-
-	// Process virtual key if provided
-	if virtualKeyValue != nil {
-		virtualKey, ok = p.store.GetVirtualKey(*virtualKeyValue)
-		if !ok || virtualKey == nil || !virtualKey.IsActive {
-			return nil, nil
-		}
-	}
-
-	// Attaching team and customer based on the virtual key
-	if virtualKey != nil {
-		if virtualKey.TeamID != nil {
-			ctx.SetValue(schemas.BifrostContextKeyGovernanceTeamID, *virtualKey.TeamID)
-		}
-		if virtualKey.Team != nil {
-			ctx.SetValue(schemas.BifrostContextKeyGovernanceTeamName, virtualKey.Team.Name)
-		}
-		if virtualKey.CustomerID != nil {
-			ctx.SetValue(schemas.BifrostContextKeyGovernanceCustomerID, *virtualKey.CustomerID)
-		}
-		if virtualKey.Customer != nil {
-			ctx.SetValue(schemas.BifrostContextKeyGovernanceCustomerName, virtualKey.Customer.Name)
-		}
-	}
-
-	//1. Apply routing rules only if we have rules or matched decision
-	var routingDecision *RoutingDecision
-	if hasRoutingRules {
-		var err error
-		payload, routingDecision, err = p.applyRoutingRules(ctx, req, payload, virtualKey)
-		if err != nil {
-			return nil, err
-		}
-		// Mark for marshal if a routing rule matched
-		if routingDecision != nil {
-			needsMarshal = true
-		}
-	}
-
-	// Process virtual key if provided
-	if virtualKey != nil {
-		//2. Load balance provider
-		payload, err = p.loadBalanceProvider(ctx, req, payload, virtualKey)
-		if err != nil {
-			return nil, err
-		}
-		//3. Add MCP tools only when auto-inject is enabled and header not already set by the caller
-		p.cfgMutex.RLock()
-		autoInjectDisabled := p.disableAutoToolInject != nil && *p.disableAutoToolInject
-		p.cfgMutex.RUnlock()
-		if !autoInjectDisabled {
-			// Treat an explicitly-present (even empty) x-bf-mcp-include-tools header as "present"
-			// so that callers can block auto-injection by sending an empty header value.
-			headerPresent := false
-			for k := range req.Headers {
-				if strings.EqualFold(k, "x-bf-mcp-include-tools") {
-					headerPresent = true
-					break
-				}
-			}
-			if !headerPresent {
-				req.Headers, err = p.addMCPIncludeTools(req.Headers, virtualKey)
-				if err != nil {
-					p.logger.Error("failed to add MCP include tools: %v", err)
-					return nil, nil
-				}
-			}
-		}
-		needsMarshal = true
-	}
-
-	// Only marshal if something changed (VK processing or routing decision matched)
-	if needsMarshal {
-		if err := network.SerializePayloadToRequest(req, payload, isMultipart, contentType); err != nil {
-			p.logger.Error("failed to serialize request body in governance plugin: %v", err)
-			return nil, nil
-		}
-	}
-
+// HTTPTransportPreAuthHook is a no-op: this plugin does no credential work, so it has
+// nothing to do before the transport authenticates the request (HTTPTransportPlugin interface).
+func (*GovernancePlugin) HTTPTransportPreAuthHook(_ *schemas.BifrostContext, _ *schemas.HTTPRequest) (*schemas.HTTPResponse, error) {
 	return nil, nil
 }
 
-// governLargePayload handles read-only governance for large payload requests.
-// The request body is streaming and cannot be modified, so we build a synthetic payload
-// from pre-extracted metadata and run VK validation, routing rules, and load balancing.
-// Any model changes are propagated via the metadata in context (not body rewriting).
-func (p *GovernancePlugin) governLargePayload(ctx *schemas.BifrostContext, req *schemas.HTTPRequest, virtualKeyValue *string, hasRoutingRules bool) (*schemas.HTTPResponse, error) {
-	metadata, _ := ctx.Value(schemas.BifrostContextKeyLargePayloadMetadata).(*schemas.LargePayloadMetadata)
-	if metadata == nil || metadata.Model == "" {
-		return nil, nil
-	}
-
-	// Build synthetic payload from metadata — only the model field is needed
-	payload := map[string]any{
-		"model": metadata.Model,
-	}
-	originalModel := metadata.Model
-
-	// Process virtual key if provided
-	var virtualKey *configstoreTables.TableVirtualKey
-	if virtualKeyValue != nil {
-		vk, ok := p.store.GetVirtualKey(*virtualKeyValue)
-		if !ok || vk == nil || !vk.IsActive {
-			return nil, nil
-		}
-		virtualKey = vk
-	}
-
-	// Attaching team and customer based on the virtual key
-	if virtualKey != nil {
-		if virtualKey.TeamID != nil {
-			ctx.SetValue(schemas.BifrostContextKeyGovernanceTeamID, *virtualKey.TeamID)
-		}
-		if virtualKey.Team != nil {
-			ctx.SetValue(schemas.BifrostContextKeyGovernanceTeamName, virtualKey.Team.Name)
-		}
-		if virtualKey.CustomerID != nil {
-			ctx.SetValue(schemas.BifrostContextKeyGovernanceCustomerID, *virtualKey.CustomerID)
-		}
-		if virtualKey.Customer != nil {
-			ctx.SetValue(schemas.BifrostContextKeyGovernanceCustomerName, virtualKey.Customer.Name)
-		}
-	}
-
-	// Apply routing rules (read-only: decisions still affect downstream evaluation)
-	if hasRoutingRules {
-		var err error
-		payload, _, err = p.applyRoutingRules(ctx, req, payload, virtualKey)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	// Process virtual key: load balance + MCP tool headers
-	if virtualKey != nil {
-		var err error
-		payload, err = p.loadBalanceProvider(ctx, req, payload, virtualKey)
-		if err != nil {
-			return nil, err
-		}
-		// MCP tool headers — apply the same auto-inject guard as the normal path:
-		// skip when DisableAutoToolInject is set or the caller already sent the header.
-		p.cfgMutex.RLock()
-		autoInjectDisabled := p.disableAutoToolInject != nil && *p.disableAutoToolInject
-		p.cfgMutex.RUnlock()
-		if !autoInjectDisabled {
-			headerPresent := false
-			for k := range req.Headers {
-				if strings.EqualFold(k, "x-bf-mcp-include-tools") {
-					headerPresent = true
-					break
-				}
-			}
-			if !headerPresent {
-				req.Headers, err = p.addMCPIncludeTools(req.Headers, virtualKey)
-				if err != nil {
-					p.logger.Error("failed to add MCP include tools: %v", err)
-					return nil, nil
-				}
-			}
-		}
-	}
-
-	// Propagate model changes to metadata so downstream hydration picks up
-	// the load-balanced/routed model (e.g., provider prefix added by LB).
-	if newModel, ok := payload["model"].(string); ok && newModel != originalModel {
-		metadata.Model = newModel
-	}
-
-	// No body serialization — large payload body streams through unchanged
+// HTTPTransportPreHook is retained as a no-op so governance still satisfies the
+// HTTPTransportPlugin interface (used by the enterprise wrapper's 503 gate delegation).
+// All routing now flows through PreRequestHook: body-having requests via handleRequest,
+// large-payload requests via PreRequestHook reading LargePayloadMetadata, and realtime WS
+// upgrades via the realtime handler's explicit RunPreRequestHooks call.
+func (p *GovernancePlugin) HTTPTransportPreHook(ctx *schemas.BifrostContext, req *schemas.HTTPRequest) (*schemas.HTTPResponse, error) {
 	return nil, nil
 }
 
@@ -579,87 +348,44 @@ func (p *GovernancePlugin) HTTPTransportStreamChunkHook(ctx *schemas.BifrostCont
 	return chunk, nil
 }
 
-// loadBalanceProvider loads balances the provider for the request
-// Parameters:
-//   - req: The HTTP request
-//   - body: The request body
-//   - virtualKey: The virtual key configuration
-//
-// Returns:
-//   - map[string]any: The updated request body
-//   - error: Any error that occurred during processing
-func (p *GovernancePlugin) loadBalanceProvider(ctx *schemas.BifrostContext, req *schemas.HTTPRequest, body map[string]any, virtualKey *configstoreTables.TableVirtualKey) (map[string]any, error) {
-	// Check if the request has a model field
-	modelValue, hasModel := body["model"]
-	isGeminiPath := strings.Contains(req.Path, "/genai")
-	isBedrockPath := strings.Contains(req.Path, "/bedrock")
-	if !hasModel {
-		// For genai integration, model is present in URL path instead of the request body
-		if isGeminiPath {
-			// Prefer context value set by a routing rule (format: "provider/model:suffix")
-			if ctxModel, ok := ctx.Value("model").(string); ok && ctxModel != "" {
-				modelValue = ctxModel
-			} else {
-				modelValue = req.CaseInsensitivePathParamLookup("model")
-			}
-		} else if isBedrockPath {
-			// For bedrock integration, model is present in URL path as modelId
-			// Prefer context value set by a routing rule (format: "provider/model")
-			if ctxModelID, ok := ctx.Value("modelId").(string); ok && ctxModelID != "" {
-				modelValue = ctxModelID
-			} else {
-				rawModelID := req.CaseInsensitivePathParamLookup("modelId")
-				if rawModelID == "" {
-					return body, nil
-				}
-				// URL-decode the modelId (Bedrock model IDs may be URL-encoded, e.g. anthropic%2Fclaude-3-5-sonnet)
-				decoded, err := url.PathUnescape(rawModelID)
-				if err != nil {
-					decoded = rawModelID
-				}
-				modelValue = decoded
-			}
-		} else {
-			return body, nil
-		}
-	}
-	modelStr, ok := modelValue.(string)
-	if !ok || modelStr == "" {
-		return body, nil
-	}
-	var genaiRequestSuffix string
-	// Remove Google GenAI API endpoint suffixes if present
-	if isGeminiPath {
-		for _, sfx := range gemini.GeminiRequestSuffixPaths {
-			if before, ok := strings.CutSuffix(modelStr, sfx); ok {
-				modelStr = before
-				genaiRequestSuffix = sfx
-				break
-			}
-		}
-	}
-	// Check if model already has provider prefix (contains "/")
-	if strings.Contains(modelStr, "/") {
-		provider, _ := schemas.ParseModelString(modelStr, "")
-		// Checking valid provider when store is available; if store is nil,
-		// assume the prefixed model should be left unchanged.
-		if p.inMemoryStore != nil {
-			if _, ok := p.inMemoryStore.GetConfiguredProviders()[provider]; ok {
-				return body, nil
-			}
-		} else {
-			return body, nil
-		}
+// GetVirtualKey resolves a virtual key by its value. Exposed so the routing plugin can build
+// the rule scope chain from the same key this plugin governs.
+func (p *GovernancePlugin) GetVirtualKey(ctx context.Context, vkValue string) (*configstoreTables.TableVirtualKey, bool) {
+	return p.store.GetVirtualKey(ctx, vkValue)
+}
+
+// GetBudgetAndRateLimitStatus reports live budget and rate limit usage for a provider/model
+// pair. Exposed so routing rules can test budget_used, tokens_used and request.
+func (p *GovernancePlugin) GetBudgetAndRateLimitStatus(ctx context.Context, model string, provider schemas.ModelProvider, vk *configstoreTables.TableVirtualKey, budgetBaselines map[string]float64, tokenBaselines map[string]int64, requestBaselines map[string]int64) *BudgetAndRateLimitStatus {
+	return p.store.GetBudgetAndRateLimitStatus(ctx, model, provider, vk, budgetBaselines, tokenBaselines, requestBaselines)
+}
+
+// LoadBalanceProvider picks a weighted provider from the VK's configs for req.Model
+// and mutates req.Provider/req.Model with the refined provider/model. Also populates req.Fallbacks
+// from the remaining weighted providers if no fallbacks were configured by the caller.
+func (p *GovernancePlugin) LoadBalanceProvider(ctx *schemas.BifrostContext, req *schemas.BifrostRequest, virtualKey *configstoreTables.TableVirtualKey) error {
+	if virtualKey == nil {
+		return nil
 	}
 
-	ctx.AppendRoutingEngineLog(schemas.RoutingEngineGovernance, fmt.Sprintf("Loading balance provider for model %s", modelStr))
+	provider, modelStr, existingFallbacks := req.GetRequestFields()
+	if modelStr == "" {
+		return nil
+	}
+
+	if provider != "" {
+		ctx.AppendRoutingEngineLog(schemas.RoutingEngineGovernance, schemas.LogLevelInfo, fmt.Sprintf("Skipping load balancing for model %s: provider %s already set", modelStr, provider))
+		return nil
+	}
+
+	ctx.AppendRoutingEngineLog(schemas.RoutingEngineGovernance, schemas.LogLevelInfo, fmt.Sprintf("Load balancing provider for model %s", modelStr))
 
 	// Get provider configs for this virtual key
 	providerConfigs := virtualKey.ProviderConfigs
 	if len(providerConfigs) == 0 {
-		ctx.AppendRoutingEngineLog(schemas.RoutingEngineGovernance, fmt.Sprintf("No provider configs on virtual key %s for model %s, skipping load balancing", virtualKey.Name, modelStr))
+		ctx.AppendRoutingEngineLog(schemas.RoutingEngineGovernance, schemas.LogLevelWarn, fmt.Sprintf("No provider configs on virtual key %s for model %s, skipping load balancing", virtualKey.Name, modelStr))
 		// No provider configs, continue without modification
-		return body, nil
+		return nil
 	}
 
 	var configuredProviders []string
@@ -667,10 +393,24 @@ func (p *GovernancePlugin) loadBalanceProvider(ctx *schemas.BifrostContext, req 
 		configuredProviders = append(configuredProviders, pc.Provider)
 	}
 	p.logger.Debug("[Governance] Virtual key has %d provider configs: %v", len(providerConfigs), configuredProviders)
-	ctx.AppendRoutingEngineLog(schemas.RoutingEngineGovernance, fmt.Sprintf("Load balancing model %s across %d configured providers: %v", modelStr, len(providerConfigs), configuredProviders))
+	ctx.AppendRoutingEngineLog(schemas.RoutingEngineGovernance, schemas.LogLevelInfo, fmt.Sprintf("Load balancing model %s across %d configured providers: %v", modelStr, len(providerConfigs), configuredProviders))
+
+	// Pre-pass: if any config for a provider blacklists the model, that provider is fully blocked.
+	blacklistedProviders := make(map[string]bool)
+	for _, config := range providerConfigs {
+		if config.BlacklistedModels.IsBlocked(modelStr) {
+			blacklistedProviders[config.Provider] = true
+		}
+	}
 
 	allowedProviderConfigs := make([]configstoreTables.TableVirtualKeyProviderConfig, 0)
 	for _, config := range providerConfigs {
+		// Blacklist check wins over allowlist (same as provider-key enforcement)
+		if blacklistedProviders[config.Provider] {
+			ctx.AppendRoutingEngineLog(schemas.RoutingEngineGovernance, schemas.LogLevelInfo, fmt.Sprintf("Provider %s excluded: model %s is blacklisted", config.Provider, modelStr))
+			continue
+		}
+
 		// Delegate model allowance check to model catalog
 		// This handles all cross-provider logic (OpenRouter, Vertex, Groq, Bedrock)
 		// and provider-prefixed allowed_models entries
@@ -692,16 +432,16 @@ func (p *GovernancePlugin) loadBalanceProvider(ctx *schemas.BifrostContext, req 
 		if isProviderAllowed {
 			// Check if the provider's budget or rate limits are violated using resolver helper methods
 			if p.resolver.isProviderBudgetViolated(ctx, virtualKey, config) {
-				ctx.AppendRoutingEngineLog(schemas.RoutingEngineGovernance, fmt.Sprintf("Provider %s excluded: budget limit violated", config.Provider))
+				ctx.AppendRoutingEngineLog(schemas.RoutingEngineGovernance, schemas.LogLevelInfo, fmt.Sprintf("Provider %s excluded: budget limit violated", config.Provider))
 				continue
 			}
 			if p.resolver.isProviderRateLimitViolated(ctx, virtualKey, config) {
-				ctx.AppendRoutingEngineLog(schemas.RoutingEngineGovernance, fmt.Sprintf("Provider %s excluded: rate limit violated", config.Provider))
+				ctx.AppendRoutingEngineLog(schemas.RoutingEngineGovernance, schemas.LogLevelInfo, fmt.Sprintf("Provider %s excluded: rate limit violated", config.Provider))
 				continue
 			}
 			allowedProviderConfigs = append(allowedProviderConfigs, config)
 		} else {
-			ctx.AppendRoutingEngineLog(schemas.RoutingEngineGovernance, fmt.Sprintf("Provider %s excluded: model %s not in allowed models list", config.Provider, modelStr))
+			ctx.AppendRoutingEngineLog(schemas.RoutingEngineGovernance, schemas.LogLevelInfo, fmt.Sprintf("Provider %s excluded: model %s not in allowed models list", config.Provider, modelStr))
 		}
 	}
 
@@ -710,15 +450,15 @@ func (p *GovernancePlugin) loadBalanceProvider(ctx *schemas.BifrostContext, req 
 		allowedProviders = append(allowedProviders, pc.Provider)
 	}
 	p.logger.Debug("[Governance] Allowed providers after filtering: %v", allowedProviders)
-	ctx.AppendRoutingEngineLog(schemas.RoutingEngineGovernance, fmt.Sprintf("Allowed providers after filtering: %v", allowedProviders))
+	ctx.AppendRoutingEngineLog(schemas.RoutingEngineGovernance, schemas.LogLevelInfo, fmt.Sprintf("Allowed providers after filtering: %v", allowedProviders))
 
 	if len(allowedProviderConfigs) == 0 {
-		ctx.AppendRoutingEngineLog(schemas.RoutingEngineGovernance, fmt.Sprintf("No eligible providers remaining after filtering for model %s, skipping load balancing", modelStr))
+		ctx.AppendRoutingEngineLog(schemas.RoutingEngineGovernance, schemas.LogLevelInfo, fmt.Sprintf("No eligible providers remaining after filtering for model %s, skipping load balancing", modelStr))
 		// TODO: Send proper error if (overall VK budget/rate limit) or (all provider budgets/rate limits) are violated
 		// No allowed provider configs, continue without modification
-		return body, nil
+		return nil
 	}
-	// Separate providers with weight set (participate in routing) from those without (nil weight = excluded from routing)
+
 	weightedConfigs := make([]configstoreTables.TableVirtualKeyProviderConfig, 0, len(allowedProviderConfigs))
 	for _, config := range allowedProviderConfigs {
 		if config.Weight != nil {
@@ -726,255 +466,129 @@ func (p *GovernancePlugin) loadBalanceProvider(ctx *schemas.BifrostContext, req 
 		}
 	}
 
+	if len(weightedConfigs) == 0 {
+		// All allowed configs survived the model-allowance / budget / rate-limit filters,
+		// but none of them have a Weight set — there's nothing to feed weighted selection.
+		// Emit an explicit log so the routing trail explains why governance stops here
+		// instead of trailing off after "Allowed providers after filtering: [...]".
+		ctx.AppendRoutingEngineLog(schemas.RoutingEngineGovernance, schemas.LogLevelInfo, fmt.Sprintf("No weighted configs for model %s — none of the allowed VK provider configs have a weight assigned; skipping load balancing", modelStr))
+		return nil
+	}
+
 	var selectedProvider schemas.ModelProvider
-
-	if len(weightedConfigs) > 0 {
-		// Weighted random selection from providers that have weight set
-		totalWeight := 0.0
-		for _, config := range weightedConfigs {
-			totalWeight += getWeight(config.Weight)
+	totalWeight := 0.0
+	for _, config := range weightedConfigs {
+		totalWeight += getWeight(config.Weight)
+	}
+	// Generate random number between 0 and totalWeight
+	randomValue := rand.Float64() * totalWeight
+	// Select provider based on weighted random selection
+	currentWeight := 0.0
+	for _, config := range weightedConfigs {
+		currentWeight += getWeight(config.Weight)
+		if randomValue <= currentWeight {
+			selectedProvider = schemas.ModelProvider(config.Provider)
+			break
 		}
-		// Generate random number between 0 and totalWeight
-		randomValue := rand.Float64() * totalWeight
-		// Select provider based on weighted random selection
-		currentWeight := 0.0
-		for _, config := range weightedConfigs {
-			currentWeight += getWeight(config.Weight)
-			if randomValue <= currentWeight {
-				selectedProvider = schemas.ModelProvider(config.Provider)
-				break
-			}
-		}
-		// Fallback: if no provider was selected (shouldn't happen but guard against FP issues)
-		if selectedProvider == "" {
-			selectedProvider = schemas.ModelProvider(weightedConfigs[0].Provider)
-		}
-	} else {
-		// No providers have weight set
-		return body, nil
+	}
+	// Fallback: if no provider was selected (shouldn't happen but guard against FP issues)
+	if selectedProvider == "" {
+		selectedProvider = schemas.ModelProvider(weightedConfigs[0].Provider)
 	}
 
-	p.logger.Debug("[Governance] Selected provider: %s", selectedProvider)
-	ctx.AppendRoutingEngineLog(schemas.RoutingEngineGovernance, fmt.Sprintf("Selected provider %s for model %s (from %d eligible: %v)", selectedProvider, modelStr, len(allowedProviderConfigs), allowedProviders))
+	p.logger.Debug("[governance] Selected provider: %s", selectedProvider)
+	ctx.AppendRoutingEngineLog(schemas.RoutingEngineGovernance, schemas.LogLevelInfo, fmt.Sprintf("Selected provider %s for model %s (from %d eligible: %v)", selectedProvider, modelStr, len(allowedProviderConfigs), allowedProviders))
 
-	// For genai integration, model is present in URL path instead of the request body
-	if isGeminiPath {
-		newModelWithRequestSuffix := string(selectedProvider) + "/" + modelStr + genaiRequestSuffix
-		ctx.SetValue("model", newModelWithRequestSuffix)
-	} else if isBedrockPath {
-		// For bedrock integration, model is present in URL path as modelId
-		ctx.SetValue("modelId", string(selectedProvider)+"/"+modelStr)
-	} else {
+	refinedModel := modelStr
+	// Refine the model for the selected provider
+	if p.modelCatalog != nil {
 		var err error
-		refinedModel := modelStr
-		// Refine the model for the selected provider
-		if p.modelCatalog != nil {
-			refinedModel, err = p.modelCatalog.RefineModelForProvider(selectedProvider, modelStr)
-			if err != nil {
-				return body, err
-			}
+		refinedModel, err = p.modelCatalog.RefineModelForProvider(selectedProvider, modelStr)
+		if err != nil {
+			return err
 		}
-		// Update the model field in the request body
-		body["model"] = string(selectedProvider) + "/" + refinedModel
 	}
-	// Append governance to routing engines used
+
+	req.SetProvider(selectedProvider)
+	req.SetModel(refinedModel)
+
 	schemas.AppendToContextList(ctx, schemas.BifrostContextKeyRoutingEnginesUsed, schemas.RoutingEngineGovernance)
 
-	// Check if fallbacks field is already present
-	_, hasFallbacks := body["fallbacks"]
-	// Use the same candidate set that was used for primary selection
-	fallbackConfigs := weightedConfigs
-	if !hasFallbacks && len(fallbackConfigs) > 1 {
-		// Sort fallback configs by weight (descending)
+	if len(existingFallbacks) == 0 && len(weightedConfigs) > 1 {
+		fallbackConfigs := append([]configstoreTables.TableVirtualKeyProviderConfig(nil), weightedConfigs...)
 		sort.Slice(fallbackConfigs, func(i, j int) bool {
 			return getWeight(fallbackConfigs[i].Weight) > getWeight(fallbackConfigs[j].Weight)
 		})
 
 		// Filter out the selected provider and create fallbacks array
-		fallbacks := make([]string, 0, len(fallbackConfigs)-1)
+		fallbacks := make([]schemas.Fallback, 0, len(fallbackConfigs)-1)
 		for _, config := range fallbackConfigs {
-			if config.Provider != string(selectedProvider) {
-				var err error
-				refinedModel := modelStr
-				if p.modelCatalog != nil {
-					refinedModel, err = p.modelCatalog.RefineModelForProvider(schemas.ModelProvider(config.Provider), modelStr)
-					if err != nil {
-						// Skip fallback if model refinement fails
-						p.logger.Warn("failed to refine model for fallback, skipping fallback in governance plugin: %v", err)
-						continue
-					}
+			if config.Provider == string(selectedProvider) {
+				continue
+			}
+			fbProvider := schemas.ModelProvider(config.Provider)
+			fbModel := modelStr
+			if p.modelCatalog != nil {
+				refined, err := p.modelCatalog.RefineModelForProvider(fbProvider, modelStr)
+				if err != nil {
+					p.logger.Warn("failed to refine model for fallback, skipping fallback in governance plugin: %v", err)
+					ctx.AppendRoutingEngineLog(schemas.RoutingEngineGovernance, schemas.LogLevelWarn, fmt.Sprintf("Fallback provider %s skipped: failed to refine model %s for this provider", fbProvider, modelStr))
+					continue
 				}
-				fallbacks = append(fallbacks, string(schemas.ModelProvider(config.Provider))+"/"+refinedModel)
+				fbModel = refined
 			}
+			fallbacks = append(fallbacks, schemas.Fallback{Provider: fbProvider, Model: fbModel})
 		}
-
-		// Add fallbacks to request body
-		body["fallbacks"] = fallbacks
-		ctx.AppendRoutingEngineLog(schemas.RoutingEngineGovernance, fmt.Sprintf("Added %d fallback providers: %v", len(fallbacks), fallbacks))
+		req.SetFallbacks(fallbacks)
+		ctx.AppendRoutingEngineLog(schemas.RoutingEngineGovernance, schemas.LogLevelInfo, fmt.Sprintf("Added %d fallback providers", len(fallbacks)))
 	}
 
-	return body, nil
+	return nil
 }
 
-// applyRoutingRules evaluates routing rules and returns both the modified payload AND the routing decision
-// This allows the caller to determine if marshaling is necessary (only if decision != nil or payload changed)
-// Parameters:
-//   - ctx: Bifrost context
-//   - req: HTTP request
-//   - body: Request body (may be modified if routing rule matches)
-//   - virtualKey: Virtual key configuration (may be nil)
+// PublishRoutingAllowlist records, for downstream routing layers, which of the VK's configured
+// providers permit modelStr according to the VK's own allowed_models / blocked_models. It is a
+// coarse provider gate (BifrostContextKeyRoutingAllowedProviders) layered on top of the model
+// catalog checks those layers already run — its purpose is to stop a later routing layer (load
+// balancing, model-catalog resolution) from selecting a provider the VK forbids for this model,
+// even when governance itself couldn't pick one. An empty slice means "no provider is permitted"
+// (fail-closed via the empty-provider validation in handleRequest); a nil VK publishes nothing.
 //
-// Returns:
-//   - map[string]any: The potentially modified request body
-//   - *RoutingDecision: The matched routing decision (nil if no rule matched)
-//   - error: Any error that occurred during evaluation
-func (p *GovernancePlugin) applyRoutingRules(ctx *schemas.BifrostContext, req *schemas.HTTPRequest, body map[string]any, virtualKey *configstoreTables.TableVirtualKey) (map[string]any, *RoutingDecision, error) {
-	// Check if the request has a model field
-	modelValue, hasModel := body["model"]
-	isGeminiPath := strings.Contains(req.Path, "/genai")
-	isBedrockPath := strings.Contains(req.Path, "/bedrock")
-	if !hasModel {
-		// For genai integration, model is present in URL path
-		if isGeminiPath {
-			modelValue = req.CaseInsensitivePathParamLookup("model")
-		} else if isBedrockPath {
-			// For bedrock integration, model is present in URL path as modelId
-			rawModelID := req.CaseInsensitivePathParamLookup("modelId")
-			if rawModelID == "" {
-				return body, nil, nil
-			}
-			// URL-decode the modelId (Bedrock model IDs may be URL-encoded)
-			decoded, err := url.PathUnescape(rawModelID)
-			if err != nil {
-				decoded = rawModelID
-			}
-			modelValue = decoded
-		} else {
-			return body, nil, nil
+// Provider prefixes on the request model are already split into req.Provider + bare model at the
+// HTTP layer (resolveModelAndProvider), so VK allowed_models / blocked_models are matched against
+// bare names and plain membership checks are sufficient here.
+func (p *GovernancePlugin) PublishRoutingAllowlist(ctx *schemas.BifrostContext, virtualKey *configstoreTables.TableVirtualKey, modelStr string) {
+	if virtualKey == nil {
+		return
+	}
+	allowed := make([]schemas.ModelProvider, 0, len(virtualKey.ProviderConfigs))
+	for _, pc := range virtualKey.ProviderConfigs {
+		// No model to filter on → keep the provider so we don't over-restrict.
+		if modelStr == "" ||
+			(pc.AllowedModels.IsAllowed(modelStr) && !pc.BlacklistedModels.IsBlocked(modelStr)) {
+			allowed = append(allowed, schemas.ModelProvider(pc.Provider))
 		}
 	}
-
-	modelStr, ok := modelValue.(string)
-	if !ok || modelStr == "" {
-		return body, nil, nil
-	}
-
-	var genaiRequestSuffix string
-	if strings.Contains(req.Path, "/genai") {
-		for _, sfx := range gemini.GeminiRequestSuffixPaths {
-			if before, ok := strings.CutSuffix(modelStr, sfx); ok {
-				modelStr = before
-				genaiRequestSuffix = sfx
-				break
-			}
-		}
-	}
-
-	// Parse provider and model from modelStr (format: "provider/model" or just "model")
-	provider, model := schemas.ParseModelString(modelStr, "")
-
-	// Extract normalized request type from context (set by HTTP middleware)
-	requestType := ""
-	if val := ctx.Value(schemas.BifrostContextKeyHTTPRequestType); val != nil {
-		if requestTypeEnum, ok := val.(schemas.RequestType); ok {
-			requestType = string(requestTypeEnum)
-		} else if requestTypeStr, ok := val.(string); ok {
-			requestType = requestTypeStr
-		}
-	}
-
-	// Build routing context
-	routingCtx := &RoutingContext{
-		VirtualKey:               virtualKey,
-		Provider:                 provider,
-		Model:                    model,
-		RequestType:              requestType,
-		Headers:                  req.Headers,
-		QueryParams:              req.Query,
-		BudgetAndRateLimitStatus: p.store.GetBudgetAndRateLimitStatus(ctx, model, provider, virtualKey, nil, nil, nil),
-	}
-
-	p.logger.Debug("[HTTPTransport] Built routing context: provider=%s, model=%s, requestType=%s, vk=%v, headerCount=%d, paramCount=%d",
-		provider, model, requestType, virtualKey != nil, len(req.Headers), len(req.Query))
-	ctx.AppendRoutingEngineLog(schemas.RoutingEngineRoutingRule, fmt.Sprintf("Evaluating routing rules for model=%s, provider=%s, requestType=%s", model, provider, requestType))
-
-	// Evaluate routing rules
-	decision, err := p.engine.EvaluateRoutingRules(ctx, routingCtx)
-	if err != nil {
-		p.logger.Error("failed to evaluate routing rules: %v", err)
-		ctx.AppendRoutingEngineLog(schemas.RoutingEngineRoutingRule, fmt.Sprintf("Routing rule evaluation error: %v", err))
-		return body, nil, nil
-	}
-
-	// If a routing rule matched, apply the decision
-	if decision != nil {
-		p.logger.Debug("[Governance] Routing rule matched: %s", decision.MatchedRuleName)
-
-		// Update model in request body
-		if strings.Contains(req.Path, "/genai") {
-			// For genai, model is in URL path
-			newModel := decision.Model + genaiRequestSuffix
-			// Add provider prefix if present (because there can be other routing rules down stream that can add the provider)
-			if decision.Provider != "" {
-				newModel = decision.Provider + "/" + newModel
-			}
-			ctx.SetValue("model", newModel)
-		} else if isBedrockPath {
-			// For bedrock, model is in URL path as modelId
-			// Set new modelId in context so bedrockPreCallback picks it up via ctx.UserValue("modelId")
-			newModel := decision.Model
-			if decision.Provider != "" {
-				newModel = decision.Provider + "/" + newModel
-			}
-			ctx.SetValue("modelId", newModel)
-		} else {
-			// For regular requests, update in body
-			newModel := decision.Model
-			// Add provider prefix if present (because there can be other routing rules down stream that can add the provider)
-			if decision.Provider != "" {
-				newModel = decision.Provider + "/" + newModel
-			}
-			body["model"] = newModel
-		}
-		// Append routing-rule to routing engines used
-		schemas.AppendToContextList(ctx, schemas.BifrostContextKeyRoutingEnginesUsed, schemas.RoutingEngineRoutingRule)
-
-		// Add fallbacks if present
-		if len(decision.Fallbacks) > 0 {
-			body["fallbacks"] = decision.Fallbacks
-		}
-
-		// Pin specific API key by ID if the routing rule specifies one
-		if decision.KeyID != "" {
-			ctx.SetValue(schemas.BifrostContextKeyAPIKeyID, decision.KeyID)
-		}
-
-		p.logger.Debug("[Governance] Applied routing decision: provider=%s, model=%s, keyID=%s, fallbacks=%v", decision.Provider, decision.Model, decision.KeyID, decision.Fallbacks)
-	}
-
-	return body, decision, nil
+	ctx.SetValue(schemas.BifrostContextKeyRoutingAllowedProviders, allowed)
 }
 
-// addMCPIncludeTools adds the x-bf-mcp-include-tools header to the request headers
-// Parameters:
-//   - headers: The request headers
-//   - virtualKey: The virtual key configuration
-//
-// Returns:
-//   - map[string]string: The updated request headers
-//   - error: Any error that occurred during processing
-func (p *GovernancePlugin) addMCPIncludeTools(headers map[string]string, virtualKey *configstoreTables.TableVirtualKey) (map[string]string, error) {
-	if headers == nil {
-		headers = make(map[string]string)
-	}
-
-	executeOnlyTools := make([]string, 0)
-
-	// Build a lookup of AllowOnAllVirtualKeys clients: clientID -> clientName
+// computeMCPIncludeTools builds the MCP include-tools list for a virtual key. Returns the list
+// directly; callers store it via ctx.SetValue(schemas.MCPContextKeyIncludeTools, ...). VK-specific
+// MCP configs take precedence over AllowOnAllVirtualKeys clients.
+func (p *GovernancePlugin) computeMCPIncludeTools(virtualKey *configstoreTables.TableVirtualKey) []string {
 	var allowAllVKsClients map[string]string
 	if p.inMemoryStore != nil {
 		allowAllVKsClients = p.inMemoryStore.GetMCPClientsAllowingAllVirtualKeys()
 	}
+	return p.computeMCPIncludeToolsWith(virtualKey, allowAllVKsClients)
+}
+
+// computeMCPIncludeToolsWith is the computeMCPIncludeTools variant taking a pre-fetched
+// AllowOnAllVirtualKeys map (clientID → clientName), so callers that make multiple
+// grant decisions per request can evaluate them all against one consistent snapshot.
+func (p *GovernancePlugin) computeMCPIncludeToolsWith(virtualKey *configstoreTables.TableVirtualKey, allowAllVKsClients map[string]string) []string {
+	executeOnlyTools := make([]string, 0)
+
 	if allowAllVKsClients == nil {
 		allowAllVKsClients = make(map[string]string)
 	}
@@ -1010,39 +624,68 @@ func (p *GovernancePlugin) addMCPIncludeTools(headers map[string]string, virtual
 		}
 	}
 
-	// Set even when empty to exclude tools when no tools are present in the virtual key config
-	headers["x-bf-mcp-include-tools"] = strings.Join(executeOnlyTools, ",")
-
-	return headers, nil
+	return executeOnlyTools
 }
 
-// validateRequiredHeaders checks that all configured required headers are present in the request.
-// Headers are compared case-insensitively (both sides lowercased).
-// Returns a BifrostError with status 400 if any required headers are missing, or nil if all present.
-func (p *GovernancePlugin) validateRequiredHeaders(ctx *schemas.BifrostContext) *schemas.BifrostError {
-	if p.requiredHeaders == nil || len(*p.requiredHeaders) == 0 {
-		return nil
+// pruneMCPIncludeToolsFromContext narrows a caller-provided include-tools list (stamped on ctx
+// from the x-bf-mcp-include-tools header in lib/ctx.go) down to the tools the virtual key
+// allows, and writes the pruned list back to ctx. Returns true when a caller list was present,
+// regardless of how many entries survived. Entries the key does not grant are dropped; a
+// "client-*" wildcard is kept only when the key itself is unrestricted for that client,
+// otherwise it is replaced by the key's specific grants for that client (passing the wildcard
+// through would read downstream as "all tools of this client").
+func (p *GovernancePlugin) pruneMCPIncludeToolsFromContext(ctx *schemas.BifrostContext, virtualKey *configstoreTables.TableVirtualKey) bool {
+	existing := ctx.Value(schemas.MCPContextKeyIncludeTools)
+	if existing == nil {
+		return false
 	}
-	headers, _ := ctx.Value(schemas.BifrostContextKeyRequestHeaders).(map[string]string)
-	if headers == nil {
-		headers = map[string]string{}
+	requested, _ := existing.([]string)
+
+	// Fetch the AllowOnAllVirtualKeys snapshot once so the wildcard checks (via vkSet)
+	// and the per-tool checks (via isMCPToolAllowedByVKWith) can't observe different
+	// states across a concurrent config reload.
+	var allowAllClients map[string]string
+	if p.inMemoryStore != nil {
+		allowAllClients = p.inMemoryStore.GetMCPClientsAllowingAllVirtualKeys()
 	}
-	var missing []string
-	for _, h := range *p.requiredHeaders {
-		if _, ok := headers[strings.ToLower(h)]; !ok {
-			missing = append(missing, h)
+
+	vkTools := p.computeMCPIncludeToolsWith(virtualKey, allowAllClients)
+	vkSet := make(map[string]struct{}, len(vkTools))
+	for _, tool := range vkTools {
+		vkSet[tool] = struct{}{}
+	}
+
+	pruned := make([]string, 0, len(requested))
+	seen := make(map[string]struct{}, len(requested))
+	add := func(tool string) {
+		if _, dup := seen[tool]; !dup {
+			seen[tool] = struct{}{}
+			pruned = append(pruned, tool)
 		}
 	}
-	if len(missing) > 0 {
-		return &schemas.BifrostError{
-			Type:       bifrost.Ptr("missing_required_headers"),
-			StatusCode: bifrost.Ptr(400),
-			Error: &schemas.ErrorField{
-				Message: fmt.Sprintf("missing required headers: %s", strings.Join(missing, ", ")),
-			},
+	for _, pattern := range requested {
+		if pattern == "" {
+			continue
+		}
+		if clientName, isWildcard := strings.CutSuffix(pattern, "-*"); isWildcard {
+			if _, ok := vkSet[pattern]; ok {
+				add(pattern)
+				continue
+			}
+			for _, tool := range vkTools {
+				if strings.HasPrefix(tool, clientName+"-") {
+					add(tool)
+				}
+			}
+			continue
+		}
+		if p.isMCPToolAllowedByVKWith(virtualKey, pattern, allowAllClients) {
+			add(pattern)
 		}
 	}
-	return nil
+
+	ctx.SetValue(schemas.MCPContextKeyIncludeTools, pruned)
+	return true
 }
 
 // EvaluateGovernanceRequest is a common function that handles virtual key validation
@@ -1061,14 +704,14 @@ func (p *GovernancePlugin) EvaluateGovernanceRequest(ctx *schemas.BifrostContext
 	// Checking if the virtual key is valid or not
 	isVirtualKeyValid := false
 	if evaluationRequest.VirtualKey != "" {
-		_, exists := p.store.GetVirtualKey(evaluationRequest.VirtualKey)
+		_, exists := p.store.GetVirtualKey(ctx, evaluationRequest.VirtualKey)
 		if exists {
 			isVirtualKeyValid = true
 		} else {
 			// VK was provided but does not exist in the store — reject regardless of mandatory setting
 			return nil, &schemas.BifrostError{
-				Type:       bifrost.Ptr("virtual_key_not_found"),
-				StatusCode: bifrost.Ptr(401),
+				Type:       new("virtual_key_not_found"),
+				StatusCode: new(401),
 				Error: &schemas.ErrorField{
 					Message: "virtual key not found. The provided virtual key does not exist or has been revoked.",
 				},
@@ -1076,15 +719,15 @@ func (p *GovernancePlugin) EvaluateGovernanceRequest(ctx *schemas.BifrostContext
 		}
 	}
 	p.cfgMutex.RLock()
-	if !isVirtualKeyValid && evaluationRequest.UserID == "" && p.isVkMandatory != nil && *p.isVkMandatory {
+	if !isVirtualKeyValid && !hasDirectKeyAuth(ctx) && evaluationRequest.UserID == "" && p.isVkMandatory != nil && *p.isVkMandatory {
 		message := "virtual key is required. Provide a virtual key via the x-bf-vk header."
 		if p.isEnterprise {
 			message = "authentication is required. Provide a virtual key (x-bf-vk), API key, or user token."
 		}
 		p.cfgMutex.RUnlock()
 		return nil, &schemas.BifrostError{
-			Type:       bifrost.Ptr("virtual_key_required"),
-			StatusCode: bifrost.Ptr(401),
+			Type:       new("virtual_key_required"),
+			StatusCode: new(401),
 			Error: &schemas.ErrorField{
 				Message: message,
 			},
@@ -1092,23 +735,95 @@ func (p *GovernancePlugin) EvaluateGovernanceRequest(ctx *schemas.BifrostContext
 	}
 	p.cfgMutex.RUnlock()
 
-	// First evaluate model and provider checks (applies even when virtual keys are disabled or not present)
-	result := p.resolver.EvaluateModelAndProviderRequest(ctx, evaluationRequest.Provider, evaluationRequest.Model)
+	// Read-only metadata calls (e.g. list models) set this flag to skip budget/rate-limit
+	// checks while still enforcing VK identity (existence, active status, provider/model filtering).
+	skipBudgetsAndRateLimits := bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipBudgetAndRateLimits)
 
-	// Check user-level governance (enterprise-only, runs before VK checks)
-	if result.Decision == DecisionAllow {
-		result = p.resolver.EvaluateUserRequest(ctx, evaluationRequest.UserID, evaluationRequest)
+	// Requests that are evaluated but never routed set this flag. Their provider is
+	// whatever upstream the caller was already talking to, not a provider an operator
+	// picked, so the VK provider allowlist carries no meaning for them.
+	skipProviderCheck := bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipProviderCheck)
+
+	// First evaluate model and provider checks (applies even when virtual keys are disabled or not present)
+	result := &EvaluationResult{
+		Decision: DecisionAllow,
+		Reason:   "Provider-level and model-level checks skipped for read-only request",
+	}
+	if !skipBudgetsAndRateLimits {
+		result = p.resolver.EvaluateModelAndProviderRequest(ctx, evaluationRequest.Provider, evaluationRequest.Model)
 	}
 
-	// If model/provider checks passed, evaluate virtual key
-	if result.Decision == DecisionAllow && evaluationRequest.VirtualKey != "" {
-		if evaluationRequest.UserID != "" {
-			// User auth present: only use VK for routing/filtering (skip rate limits and budgets)
-			result = p.resolver.EvaluateVirtualKeyRequest(ctx, evaluationRequest.VirtualKey, evaluationRequest.Provider, evaluationRequest.Model, requestType, true)
-		} else {
-			// No user auth: full VK governance (routing + limits)
-			result = p.resolver.EvaluateVirtualKeyRequest(ctx, evaluationRequest.VirtualKey, evaluationRequest.Provider, evaluationRequest.Model, requestType, false)
+	// The flow for governance checks is:
+	//   VK (identity + VK-level budget/rate-limit) -> Customer -> Team -> User
+	// VK identity runs FIRST so that revoked, provider-disallowed, or model-disallowed
+	// keys are blocked before any hierarchy state is consulted. Running Customer/Team/
+	// User ahead of VK would leak topology: a revoked key attached to an over-budget
+	// team would return 429 team-budget-exceeded instead of 403 VK-blocked, telling
+	// an attacker the key's team structure was validated.
+
+	// Resolve the VK once; it feeds both the VK evaluation and hierarchy-ID extraction.
+	var hierarchyVK *configstoreTables.TableVirtualKey
+	if evaluationRequest.VirtualKey != "" {
+		if vk, ok := p.store.GetVirtualKey(ctx, evaluationRequest.VirtualKey); ok && vk != nil {
+			hierarchyVK = vk
 		}
+	}
+
+	// Step 1: Evaluate virtual key (identity + VK-level budget/rate-limit hierarchy).
+	// Short-circuits with VirtualKeyBlocked / ProviderBlocked / ModelBlocked before
+	// we touch Customer / Team / User.
+	if result.Decision == DecisionAllow && evaluationRequest.VirtualKey != "" {
+		skipVKBudgetLimit := evaluationRequest.UserID != "" || skipBudgetsAndRateLimits
+		result = p.resolver.EvaluateVirtualKeyRequest(ctx, evaluationRequest.VirtualKey, evaluationRequest.Provider, evaluationRequest.Model, requestType, skipVKBudgetLimit, skipProviderCheck)
+	}
+
+	// Step 2: Customer-level budget (customer attached directly to VK, or via the VK's team).
+	// Fall back to the loaded relation IDs so VKs populated via joins without FK
+	// pointer columns still participate in customer-level enforcement.
+	if !skipBudgetsAndRateLimits && result.Decision == DecisionAllow && hierarchyVK != nil {
+		var customerID string
+		customerFromTeam := false
+		switch {
+		case hierarchyVK.CustomerID != nil:
+			customerID = *hierarchyVK.CustomerID
+		case hierarchyVK.Customer != nil:
+			customerID = hierarchyVK.Customer.ID
+		case hierarchyVK.Team != nil && hierarchyVK.Team.CustomerID != nil:
+			customerID = *hierarchyVK.Team.CustomerID
+			customerFromTeam = true
+		case hierarchyVK.Team != nil && hierarchyVK.Team.Customer != nil:
+			customerID = hierarchyVK.Team.Customer.ID
+			customerFromTeam = true
+		}
+		// When the request is scoped to a specific customer (header-driven, team-VK
+		// path; stamped by the enterprise plugin), skip enforcing the scalar
+		// team.CustomerID customer if it is not the scoped one — the enterprise layer
+		// enforces the scoped customer instead. Mirrors collectBudgetsFromHierarchy.
+		scopedCustomerID, _ := ctx.Value(schemas.BifrostContextKeyGovernanceScopedCustomerID).(string)
+		scopedAway := customerFromTeam && scopedCustomerID != "" && scopedCustomerID != customerID
+		if customerID != "" && !scopedAway {
+			result = p.resolver.EvaluateCustomerRequest(ctx, customerID, evaluationRequest)
+		}
+	}
+
+	// Step 3: Team-level budget. Fall back to vk.Team.ID when the FK pointer is nil
+	// but the relation is populated.
+	if !skipBudgetsAndRateLimits && result.Decision == DecisionAllow && hierarchyVK != nil {
+		var teamID string
+		switch {
+		case hierarchyVK.TeamID != nil:
+			teamID = *hierarchyVK.TeamID
+		case hierarchyVK.Team != nil:
+			teamID = hierarchyVK.Team.ID
+		}
+		if teamID != "" {
+			result = p.resolver.EvaluateTeamRequest(ctx, teamID, evaluationRequest)
+		}
+	}
+
+	// Step 4: User-level governance (enterprise-only).
+	if !skipBudgetsAndRateLimits && result.Decision == DecisionAllow {
+		result = p.resolver.EvaluateUserRequest(ctx, evaluationRequest.UserID, evaluationRequest)
 	}
 
 	// Check the actual MCP tools injected into the request against the VK MCPConfigs.
@@ -1150,12 +865,19 @@ func (p *GovernancePlugin) EvaluateGovernanceRequest(ctx *schemas.BifrostContext
 	// Handle decision
 	switch result.Decision {
 	case DecisionAllow:
+		// Clear any prior rejection flag (e.g. from a failed primary attempt
+		// before a fallback retry). Without this, PostLLMHook would see the
+		// stale flag and skip budget/rate-limit ID collection for the
+		// successful fallback attempt.
+		if ctx != nil {
+			ctx.ClearValue(governanceRejectedContextKey)
+		}
 		return result, nil
 
 	case DecisionVirtualKeyNotFound, DecisionVirtualKeyBlocked, DecisionModelBlocked, DecisionProviderBlocked:
 		return result, &schemas.BifrostError{
-			Type:       bifrost.Ptr(string(result.Decision)),
-			StatusCode: bifrost.Ptr(403),
+			Type:       new(string(result.Decision)),
+			StatusCode: new(403),
 			Error: &schemas.ErrorField{
 				Message: result.Reason,
 			},
@@ -1163,8 +885,8 @@ func (p *GovernancePlugin) EvaluateGovernanceRequest(ctx *schemas.BifrostContext
 
 	case DecisionRateLimited, DecisionTokenLimited, DecisionRequestLimited:
 		return result, &schemas.BifrostError{
-			Type:       bifrost.Ptr(string(result.Decision)),
-			StatusCode: bifrost.Ptr(429),
+			Type:       new(string(result.Decision)),
+			StatusCode: new(429),
 			Error: &schemas.ErrorField{
 				Message: result.Reason,
 			},
@@ -1172,8 +894,8 @@ func (p *GovernancePlugin) EvaluateGovernanceRequest(ctx *schemas.BifrostContext
 
 	case DecisionBudgetExceeded:
 		return result, &schemas.BifrostError{
-			Type:       bifrost.Ptr(string(result.Decision)),
-			StatusCode: bifrost.Ptr(402),
+			Type:       new(string(result.Decision)),
+			StatusCode: new(402),
 			Error: &schemas.ErrorField{
 				Message: result.Reason,
 			},
@@ -1181,8 +903,8 @@ func (p *GovernancePlugin) EvaluateGovernanceRequest(ctx *schemas.BifrostContext
 
 	case DecisionMCPToolBlocked:
 		return result, &schemas.BifrostError{
-			Type:       bifrost.Ptr(string(result.Decision)),
-			StatusCode: bifrost.Ptr(403),
+			Type:       new(string(result.Decision)),
+			StatusCode: new(403),
 			Error: &schemas.ErrorField{
 				Message: result.Reason,
 			},
@@ -1191,12 +913,21 @@ func (p *GovernancePlugin) EvaluateGovernanceRequest(ctx *schemas.BifrostContext
 	default:
 		// Fallback to deny for unknown decisions
 		return result, &schemas.BifrostError{
-			Type: bifrost.Ptr(string(result.Decision)),
+			Type: new(string(result.Decision)),
 			Error: &schemas.ErrorField{
 				Message: "Governance decision error",
 			},
 		}
 	}
+}
+
+// hasDirectKeyAuth returns true when the transport accepted an admin-enabled direct provider key.
+func hasDirectKeyAuth(ctx *schemas.BifrostContext) bool {
+	if ctx == nil {
+		return false
+	}
+	_, ok := ctx.Value(schemas.BifrostContextKeyDirectKey).(schemas.Key)
+	return ok
 }
 
 // isMCPToolAllowedByVK checks whether a tool pattern (in "clientName-toolName" or "clientName-*"
@@ -1246,6 +977,54 @@ func (p *GovernancePlugin) isMCPToolAllowedByVKWith(vk *configstoreTables.TableV
 	return false
 }
 
+// PreRequestHook is the per-request governance phase: it resolves the request's virtual key,
+// stamps the key's scope on ctx for downstream plugins, and narrows the MCP tool list to what
+// the key grants.
+//
+// It deliberately runs before the routing plugin so a routing rule evaluates against a fully
+// stamped context. The provider allowlist and load balancing that used to live here now run
+// from the routing plugin after rule evaluation, through PublishRoutingAllowlist and
+// LoadBalanceProvider, because both must act on the post-rule model.
+//
+// Realtime + generic streaming bypass handleRequest (see core/bifrost.go
+// RunRealtimeTurnPreHooks / RunStreamPreHooks) and are still handled at HTTPTransportPreHook.
+func (p *GovernancePlugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) error {
+	if req.RequestType == schemas.PassthroughRequest || req.RequestType == schemas.PassthroughStreamRequest {
+		return nil
+	}
+
+	virtualKeyValue := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyVirtualKey)
+	if virtualKeyValue == "" {
+		return nil
+	}
+
+	virtualKey, ok := p.store.GetVirtualKey(ctx, virtualKeyValue)
+	if !ok || virtualKey == nil || !virtualKey.IsActiveValue() || virtualKey.IsExpiredAt(time.Now().UTC()) {
+		return nil
+	}
+
+	stampGovernanceCtxFromVK(ctx, virtualKey)
+
+	// A caller-provided include-tools list can only narrow the virtual key's
+	// tool grant, never expand it — prune entries the key does not allow.
+	includeToolsProvided := p.pruneMCPIncludeToolsFromContext(ctx, virtualKey)
+
+	p.cfgMutex.RLock()
+	autoInjectDisabled := p.disableAutoToolInject != nil && *p.disableAutoToolInject
+	p.cfgMutex.RUnlock()
+	// An include-clients filter opts the request into tool injection even when
+	// auto-injection is disabled (see ParseAndAddToolsToRequest in core/mcp), so
+	// the key's allowlist must be stamped on every path where injection can run.
+	includeClientsPresent := ctx.Value(schemas.MCPContextKeyIncludeClients) != nil
+	if !includeToolsProvided && (!autoInjectDisabled || includeClientsPresent) {
+		if tools := p.computeMCPIncludeTools(virtualKey); tools != nil {
+			ctx.SetValue(schemas.MCPContextKeyIncludeTools, tools)
+		}
+	}
+
+	return nil
+}
+
 // PreLLMHook intercepts requests before they are processed (governance decision point)
 // Parameters:
 //   - ctx: The Bifrost context
@@ -1256,15 +1035,11 @@ func (p *GovernancePlugin) isMCPToolAllowedByVKWith(vk *configstoreTables.TableV
 //   - *schemas.LLMPluginShortCircuit: The plugin short circuit if the request is not allowed
 //   - error: Any error that occurred during processing
 func (p *GovernancePlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
-	// If its skip key selection - in that case we need to skip virtual key selection too
-	if bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipKeySelection) {
-		return req, nil, nil
-	}
 	// Validate required headers are present
 	if headerErr := p.validateRequiredHeaders(ctx); headerErr != nil {
 		return req, &schemas.LLMPluginShortCircuit{Error: headerErr}, nil
 	}
-	// Extract governance headers and virtual key using utility functions
+	// Extract virtual key using utility functions
 	virtualKeyValue := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyVirtualKey)
 	// Extract user ID for enterprise user-level governance
 	userID := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyUserID)
@@ -1277,6 +1052,21 @@ func (p *GovernancePlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.
 		Model:      model,
 		UserID:     userID,
 	}
+	// A batch create fans out to many completions, each naming its own model, so
+	// every model it will run is evaluated before the request itself. Every check
+	// reached from here is read-only, so the extra passes cannot double-count usage.
+	if req.RequestType == schemas.BatchCreateRequest && req.BatchCreateRequest != nil && len(req.BatchCreateRequest.Requests) > 0 {
+		for _, batchModel := range BatchCreateModels(req, model) {
+			batchEvaluationRequest := *evaluationRequest
+			batchEvaluationRequest.Model = batchModel
+			_, bifrostError := p.EvaluateGovernanceRequest(ctx, &batchEvaluationRequest, req.RequestType)
+			if bifrostError != nil {
+				return req, &schemas.LLMPluginShortCircuit{
+					Error: bifrostError,
+				}, nil
+			}
+		}
+	}
 	// Evaluate governance using common function
 	_, bifrostError := p.EvaluateGovernanceRequest(ctx, evaluationRequest, req.RequestType)
 	// Convert BifrostError to LLMPluginShortCircuit if needed
@@ -1287,6 +1077,42 @@ func (p *GovernancePlugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.
 	}
 
 	return req, nil, nil
+}
+
+// BatchCreateModels returns every distinct model an inline batch create will run,
+// starting with the request's own model.
+func BatchCreateModels(req *schemas.BifrostRequest, model string) []string {
+	if req.RequestType != schemas.BatchCreateRequest || req.BatchCreateRequest == nil || len(req.BatchCreateRequest.Requests) == 0 {
+		return []string{model}
+	}
+	seen := make(map[string]struct{})
+	models := make([]string, 0, 1)
+	add := func(m string) {
+		if m == "" {
+			return
+		}
+		if _, exists := seen[m]; exists {
+			return
+		}
+		seen[m] = struct{}{}
+		models = append(models, m)
+	}
+	add(model)
+	for _, item := range req.BatchCreateRequest.Requests {
+		// Body is the OpenAI shape, Params the Anthropic one; an item carries one.
+		for _, body := range []map[string]any{item.Body, item.Params} {
+			if m, ok := body["model"].(string); ok {
+				add(m)
+				break
+			}
+		}
+	}
+	if len(models) == 0 {
+		// No item named a model: fall back to the model-less evaluation so the
+		// provider-level and virtual-key checks still run.
+		return []string{model}
+	}
+	return models
 }
 
 // PostLLMHook processes the response and updates usage tracking (business logic execution)
@@ -1315,7 +1141,7 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 
 	if requestType == schemas.ListModelsRequest && result != nil && result.ListModelsResponse != nil && virtualKey != "" {
 		// filter models which are not supported on this virtual key
-		result.ListModelsResponse.Data = p.filterModelsForVirtualKey(result.ListModelsResponse.Data, virtualKey)
+		result.ListModelsResponse.Data = p.filterModelsForVirtualKey(ctx, result.ListModelsResponse.Data, virtualKey)
 	}
 
 	isFinalChunk := bifrost.IsFinalChunk(ctx)
@@ -1323,20 +1149,45 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 	// Build pricing scopes from context using the governance VK ID (not the raw VK token)
 	pricingScopes := modelcatalog.PricingLookupScopesFromContext(ctx, string(provider))
 
-	// Always process usage tracking (with or without virtual key)
-	// When user auth is present, skip VK usage tracking to avoid double-counting
+	// Always process usage tracking. When both virtual key and user are present,
+	// track both scopes; callers that intentionally want user-only accounting can
+	// set BifrostContextKeySkipVirtualKeyUsageTracking.
 	effectiveVK := virtualKey
-	if userID != "" {
+	if bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipVirtualKeyUsageTracking) {
 		effectiveVK = ""
 	}
 	// If effectiveVK is empty, it will be passed as empty string to postHookWorker
 	// The tracker will handle empty virtual keys gracefully by only updating provider-level and model-level usage
+	// Collect the affected budget and rate-limit IDs synchronously (fast in-memory
+	// lookups) and attach them to the context. Batch-create requests commonly omit
+	// a top-level model because each input-file row carries its own model; the
+	// store still returns provider/VK hierarchy IDs when requestedModel is empty.
+	budgetIDs, rateLimitIDs := p.store.CollectApplicableGovernanceIDs(ctx, effectiveVK, userID, provider, requestedModel)
+	if len(budgetIDs) > 0 {
+		ctx.SetValue(schemas.BifrostContextKeyGovernanceBudgetIDs, budgetIDs)
+	}
+	if len(rateLimitIDs) > 0 {
+		ctx.SetValue(schemas.BifrostContextKeyGovernanceRateLimitIDs, rateLimitIDs)
+	}
+
 	if requestedModel != "" {
+		// Attempt number distinguishes physical provider calls within one
+		// logical request so each token-consuming attempt bills exactly once.
+		// Set by core on every retry iteration.
+		attemptNumber := bifrost.GetIntFromContext(ctx, schemas.BifrostContextKeyNumberOfRetries)
+
 		p.wg.Add(1)
 		go func() {
 			defer p.wg.Done()
+			// Recover so a billing panic (e.g. an unexpected nil deref) can never
+			// crash the process and lose in-memory counters.
+			defer func() {
+				if r := recover(); r != nil {
+					p.logger.Error("recovered from panic in governance postHookWorker: %v", r)
+				}
+			}()
 			// Use the requested model for usage tracking
-			p.postHookWorker(result, provider, requestedModel, requestType, effectiveVK, requestID, userID, isFinalChunk, pricingScopes)
+			p.postHookWorker(result, err, provider, requestedModel, requestType, effectiveVK, requestID, userID, isFinalChunk, attemptNumber, pricingScopes)
 		}()
 	}
 
@@ -1354,6 +1205,11 @@ func (p *GovernancePlugin) PostLLMHook(ctx *schemas.BifrostContext, result *sche
 //   - error: Any error that occurred during processing
 func (p *GovernancePlugin) PreMCPHook(ctx *schemas.BifrostContext, req *schemas.BifrostMCPRequest) (*schemas.BifrostMCPRequest, *schemas.MCPPluginShortCircuit, error) {
 	toolName := req.GetToolName()
+
+	// Skip for non tool execution requests
+	if !req.RequestType.IsExecuteTool() {
+		return req, nil, nil
+	}
 
 	// Skip governance for codemode tools
 	if bifrost.IsCodemodeTool(toolName) {
@@ -1389,8 +1245,8 @@ func (p *GovernancePlugin) PreMCPHook(ctx *schemas.BifrostContext, req *schemas.
 	// Blind single-tool check: validate the specific tool being executed against VK MCPConfigs.
 	// This runs independently of EvaluateGovernanceRequest to enforce execution-time allow-list.
 	if virtualKeyValue != "" {
-		vk, ok := p.store.GetVirtualKey(virtualKeyValue)
-		if !ok || vk == nil || !vk.IsActive {
+		vk, ok := p.store.GetVirtualKey(ctx, virtualKeyValue)
+		if !ok || vk == nil {
 			// VK became invalid after initial check - fail closed for security
 			ctx.SetValue(governanceRejectedContextKey, true)
 			return req, &schemas.MCPPluginShortCircuit{Error: &schemas.BifrostError{
@@ -1398,6 +1254,26 @@ func (p *GovernancePlugin) PreMCPHook(ctx *schemas.BifrostContext, req *schemas.
 				StatusCode: bifrost.Ptr(403),
 				Error: &schemas.ErrorField{
 					Message: "Virtual key not found",
+				},
+			}}, nil
+		}
+		if !vk.IsActiveValue() {
+			ctx.SetValue(governanceRejectedContextKey, true)
+			return req, &schemas.MCPPluginShortCircuit{Error: &schemas.BifrostError{
+				Type:       bifrost.Ptr(string(DecisionVirtualKeyBlocked)),
+				StatusCode: bifrost.Ptr(403),
+				Error: &schemas.ErrorField{
+					Message: "Virtual key is inactive",
+				},
+			}}, nil
+		}
+		if vk.IsExpiredAt(time.Now().UTC()) {
+			ctx.SetValue(governanceRejectedContextKey, true)
+			return req, &schemas.MCPPluginShortCircuit{Error: &schemas.BifrostError{
+				Type:       bifrost.Ptr(string(DecisionVirtualKeyBlocked)),
+				StatusCode: bifrost.Ptr(403),
+				Error: &schemas.ErrorField{
+					Message: "Virtual key has expired",
 				},
 			}}, nil
 		}
@@ -1432,13 +1308,24 @@ func (p *GovernancePlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schema
 		return resp, bifrostErr, nil
 	}
 
+	// Skip non tool-execute envelopes. The MCP gate stamps MCPRequestType on both
+	// the success response (BifrostMCPResponse.ExtraFields) and the error
+	// (BifrostError.ExtraFields), so a single check covers both paths.
+	mcpReqType := schemas.MCPRequestType("")
+	if resp != nil {
+		mcpReqType = resp.ExtraFields.MCPRequestType
+	} else if bifrostErr != nil {
+		mcpReqType = bifrostErr.ExtraFields.MCPRequestType
+	}
+	if !mcpReqType.IsExecuteTool() {
+		return resp, bifrostErr, nil
+	}
+
 	// Extract governance information
 	virtualKey := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyVirtualKey)
 	requestID := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyRequestID)
-	userID := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyUserID)
 
-	// When user auth is present, skip VK usage tracking to avoid double-counting
-	if userID != "" {
+	if bifrost.GetBoolFromContext(ctx, schemas.BifrostContextKeySkipVirtualKeyUsageTracking) {
 		virtualKey = ""
 	}
 
@@ -1486,6 +1373,60 @@ func (p *GovernancePlugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schema
 	return resp, bifrostErr, nil
 }
 
+// PreMCPConnectionHook resolves the caller's identity onto the BifrostContext
+// before the connect-plugin gate releases control to the credential-store
+// resolver. This is the only point in the MCP connect lifecycle where we can
+// turn the raw x-bf-vk header into the resolved VK row ID — anything later
+// (PreMCPHook / PostMCPHook) runs after the resolver has already needed that
+// row ID, and per-user auth types (per_user_oauth, per_user_headers) key
+// their stored credentials by it.
+//
+// The hook is intentionally narrow: it ONLY populates the identity context
+// keys (VK row ID, name, team / customer fan-out). Policy checks (budget,
+// rate limit, tool allow-list) stay on PreMCPHook for the actual CallTool —
+// Connect is transport setup, not the gated operation.
+//
+// No short-circuit returned even when the VK isn't recognized: bad-VK
+// rejection belongs on the tool-call path so the caller gets a stable
+// error format. An unknown VK here simply leaves the row ID empty, and the
+// resolver will surface the "requires an identity" error itself.
+func (p *GovernancePlugin) PreMCPConnectionHook(ctx *schemas.BifrostContext, req *schemas.BifrostMCPConnectRequest) (*schemas.BifrostMCPConnectRequest, *schemas.MCPConnectionShortCircuit, error) {
+	virtualKeyValue := bifrost.GetStringFromContext(ctx, schemas.BifrostContextKeyVirtualKey)
+	if virtualKeyValue == "" {
+		return req, nil, nil
+	}
+	vk, ok := p.store.GetVirtualKey(ctx, virtualKeyValue)
+	if !ok || vk == nil {
+		// Unknown VK — leave identity unset; the resolver will surface the
+		// appropriate error on the per-user auth path. For shared-connection
+		// auth types this is a no-op (they don't read these keys).
+		return req, nil, nil
+	}
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyID, vk.ID)
+	ctx.SetValue(schemas.BifrostContextKeyGovernanceVirtualKeyName, vk.Name)
+	if vk.Team != nil {
+		ctx.SetValue(schemas.BifrostContextKeyGovernanceTeamID, vk.Team.ID)
+		ctx.SetValue(schemas.BifrostContextKeyGovernanceTeamName, vk.Team.Name)
+		if vk.Team.Customer != nil {
+			ctx.SetValue(schemas.BifrostContextKeyGovernanceCustomerID, vk.Team.Customer.ID)
+			ctx.SetValue(schemas.BifrostContextKeyGovernanceCustomerName, vk.Team.Customer.Name)
+		}
+	}
+	if vk.Customer != nil {
+		ctx.SetValue(schemas.BifrostContextKeyGovernanceCustomerID, vk.Customer.ID)
+		ctx.SetValue(schemas.BifrostContextKeyGovernanceCustomerName, vk.Customer.Name)
+	}
+	return req, nil, nil
+}
+
+// PostMCPConnectionHook is a pass-through; the identity resolution that
+// PreMCPConnectionHook performs is observation-only and has no post-connect
+// cleanup. Implementing this satisfies MCPConnectionPlugin so the typed
+// PreMCPConnectionHook is dispatched by the plugin pipeline.
+func (p *GovernancePlugin) PostMCPConnectionHook(ctx *schemas.BifrostContext, resp *schemas.BifrostMCPConnectResponse, bifrostErr *schemas.BifrostError) (*schemas.BifrostMCPConnectResponse, *schemas.BifrostError, error) {
+	return resp, bifrostErr, nil
+}
+
 // Cleanup shuts down all components gracefully
 func (p *GovernancePlugin) Cleanup() error {
 	var cleanupErr error
@@ -1518,9 +1459,10 @@ func (p *GovernancePlugin) Cleanup() error {
 //   - isBatch: Whether the request is a batch request
 //   - isFinalChunk: Whether the request is the final chunk
 //   - pricingScopes: Prebuilt pricing lookup scopes using governance VK ID (nil if not applicable)
-func (p *GovernancePlugin) postHookWorker(result *schemas.BifrostResponse, provider schemas.ModelProvider, model string, requestType schemas.RequestType, virtualKey, requestID, userID string, isFinalChunk bool, pricingScopes *modelcatalog.PricingLookupScopes) {
+func (p *GovernancePlugin) postHookWorker(result *schemas.BifrostResponse, bifrostErr *schemas.BifrostError, provider schemas.ModelProvider, model string, requestType schemas.RequestType, virtualKey, requestID, userID string, isFinalChunk bool, attemptNumber int, pricingScopes *modelcatalog.PricingLookupScopes) {
 	// Determine if request was successful
 	success := (result != nil)
+	billedReason := "success"
 
 	// Streaming detection
 	isStreaming := bifrost.IsStreamRequestType(requestType)
@@ -1531,6 +1473,17 @@ func (p *GovernancePlugin) postHookWorker(result *schemas.BifrostResponse, provi
 			cost = p.modelCatalog.CalculateCost(result, pricingScopes)
 		}
 		tokensUsed := 0
+		// The request failed/was cancelled but the provider still
+		// processed tokens (carried on BifrostError.ExtraFields.BilledUsage).
+		// Bill those tokens — Anthropic charges us for them regardless.
+		if result == nil && bifrostErr != nil && bifrostErr.ExtraFields.BilledUsage != nil {
+			billedUsage := bifrostErr.ExtraFields.BilledUsage
+			tokensUsed = billedUsage.TotalTokens
+			billedReason = "partial_usage_on_error"
+			if p.modelCatalog != nil {
+				cost = p.modelCatalog.CalculateCostForUsage(billedUsage, provider, model, requestType, pricingScopes)
+			}
+		}
 		if result != nil {
 			switch {
 			case result.TextCompletionResponse != nil && result.TextCompletionResponse.Usage != nil:
@@ -1551,21 +1504,28 @@ func (p *GovernancePlugin) postHookWorker(result *schemas.BifrostResponse, provi
 				tokensUsed = *result.TranscriptionResponse.Usage.TotalTokens
 			case result.TranscriptionStreamResponse != nil && result.TranscriptionStreamResponse.Usage != nil && result.TranscriptionStreamResponse.Usage.TotalTokens != nil:
 				tokensUsed = *result.TranscriptionStreamResponse.Usage.TotalTokens
+			case result.PassthroughResponse != nil:
+				if su := result.PassthroughResponse.PassthroughUsage; su != nil && su.LLMUsage != nil {
+					tokensUsed = su.LLMUsage.TotalTokens
+				}
 			}
 		}
+
 		// Create usage update for tracker (business logic)
 		usageUpdate := &UsageUpdate{
-			VirtualKey:   virtualKey,
-			Provider:     provider,
-			Model:        model,
-			Success:      success,
-			TokensUsed:   int64(tokensUsed),
-			Cost:         cost,
-			RequestID:    requestID,
-			UserID:       userID,
-			IsStreaming:  isStreaming,
-			IsFinalChunk: isFinalChunk,
-			HasUsageData: tokensUsed > 0,
+			VirtualKey:    virtualKey,
+			Provider:      provider,
+			Model:         model,
+			Success:       success,
+			TokensUsed:    int64(tokensUsed),
+			Cost:          cost,
+			RequestID:     requestID,
+			UserID:        userID,
+			IsStreaming:   isStreaming,
+			IsFinalChunk:  isFinalChunk,
+			HasUsageData:  tokensUsed > 0 || cost > 0,
+			AttemptNumber: attemptNumber,
+			BilledReason:  billedReason,
 		}
 
 		// Queue usage update asynchronously using tracker
@@ -1577,6 +1537,126 @@ func (p *GovernancePlugin) postHookWorker(result *schemas.BifrostResponse, provi
 // GetGovernanceStore returns the governance store
 func (p *GovernancePlugin) GetGovernanceStore() GovernanceStore {
 	return p.store
+}
+
+func (p *GovernancePlugin) ReportBatchUsage(ctx context.Context, usage batchaccounting.BatchUsageReport) error {
+	var errs []error
+
+	if usage.Cost > 0 {
+		for _, budgetID := range usage.BudgetIDs {
+			billingKey := fmt.Sprintf("%s:budget:%s", usage.RequestID, budgetID)
+			if usage.RequestID != "" && !p.tracker.tryClaimBatchBilling(billingKey) {
+				continue
+			}
+			if err := p.store.BumpBudgetUsage(ctx, budgetID, usage.Cost); err != nil {
+				p.tracker.releaseBatchBilling(billingKey)
+				errs = append(errs, err)
+			}
+		}
+	}
+
+	for _, rateLimitID := range usage.RateLimitIDs {
+		billingKey := fmt.Sprintf("%s:rate-limit:%s", usage.RequestID, rateLimitID)
+		if usage.RequestID != "" && !p.tracker.tryClaimBatchBilling(billingKey) {
+			continue
+		}
+		// BumpRateLimitUsage (not ...UsageBy) because it resets an expired window
+		// before adding, the way BumpBudgetUsage does. A batch can settle hours
+		// after it was created, so its window may well have rolled over in the
+		// meantime; without the reset the usage lands on the stale window and is
+		// then wiped by the reset worker. It adds tokensUsed and one request,
+		// which is exactly what a settled batch contributes.
+		if err := p.store.BumpRateLimitUsage(ctx, rateLimitID, usage.TokensUsed, true, true); err != nil {
+			p.tracker.releaseBatchBilling(billingKey)
+			errs = append(errs, err)
+		}
+	}
+
+	if usage.UserID != "" {
+		billingKey := fmt.Sprintf("%s:user-rate-limit:%s", usage.RequestID, usage.UserID)
+		if usage.RequestID == "" || p.tracker.tryClaimBatchBilling(billingKey) {
+			if err := p.store.UpdateUserRateLimitUsageInMemory(ctx, usage.UserID, usage.TokensUsed, true, true); err != nil {
+				p.tracker.releaseBatchBilling(billingKey)
+				errs = append(errs, err)
+			}
+		}
+	}
+
+	if usage.UserID != "" && usage.Cost > 0 {
+		billingKey := fmt.Sprintf("%s:user-budget:%s", usage.RequestID, usage.UserID)
+		if usage.RequestID == "" || p.tracker.tryClaimBatchBilling(billingKey) {
+			if err := p.store.UpdateUserBudgetUsageInMemory(ctx, usage.UserID, usage.Cost); err != nil {
+				p.tracker.releaseBatchBilling(billingKey)
+				errs = append(errs, err)
+			}
+		}
+	}
+
+	errs = append(errs, p.reportBatchModelUsage(ctx, usage)...)
+
+	return errors.Join(errs...)
+}
+
+// reportBatchModelUsage charges the budgets and rate limits that are scoped to one
+// specific model.
+//
+// They are missing from usage.BudgetIDs by construction: those ids were collected
+// while the request was in flight, and a batch create carries no top-level model
+// (each input-file row names its own), so only the all-models wildcards matched.
+// An access profile's per-model limits materialise as user-scoped configs naming
+// exactly one model and provider, which is why a model-level budget never moved for
+// a batch. Settlement does know the models, so each one is resolved and charged with
+// its own share here.
+//
+// Ids already charged above are subtracted rather than skipped by construction: the
+// wildcard tiers legitimately match both collections, and charging them twice would
+// bill the batch's whole cost a second time.
+func (p *GovernancePlugin) reportBatchModelUsage(ctx context.Context, usage batchaccounting.BatchUsageReport) []error {
+	if len(usage.ModelUsage) == 0 {
+		return nil
+	}
+	alreadyCharged := make(map[string]bool, len(usage.BudgetIDs)+len(usage.RateLimitIDs))
+	for _, id := range usage.BudgetIDs {
+		alreadyCharged["budget:"+id] = true
+	}
+	for _, id := range usage.RateLimitIDs {
+		alreadyCharged["rate-limit:"+id] = true
+	}
+
+	var errs []error
+	for _, modelUsage := range usage.ModelUsage {
+		budgetIDs, rateLimitIDs := p.store.CollectModelScopedGovernanceIDs(ctx, usage.VirtualKeyID, usage.UserID, usage.Provider, modelUsage.Model)
+		if modelUsage.Cost > 0 {
+			for _, budgetID := range budgetIDs {
+				if alreadyCharged["budget:"+budgetID] {
+					continue
+				}
+				// Keyed per model: one budget reached by two models must take both shares.
+				billingKey := fmt.Sprintf("%s:model-budget:%s:%s", usage.RequestID, modelUsage.Model, budgetID)
+				if usage.RequestID != "" && !p.tracker.tryClaimBatchBilling(billingKey) {
+					continue
+				}
+				if err := p.store.BumpBudgetUsage(ctx, budgetID, modelUsage.Cost); err != nil {
+					p.tracker.releaseBatchBilling(billingKey)
+					errs = append(errs, err)
+				}
+			}
+		}
+		for _, rateLimitID := range rateLimitIDs {
+			if alreadyCharged["rate-limit:"+rateLimitID] {
+				continue
+			}
+			billingKey := fmt.Sprintf("%s:model-rate-limit:%s:%s", usage.RequestID, modelUsage.Model, rateLimitID)
+			if usage.RequestID != "" && !p.tracker.tryClaimBatchBilling(billingKey) {
+				continue
+			}
+			if err := p.store.BumpRateLimitUsage(ctx, rateLimitID, modelUsage.TokensUsed, true, true); err != nil {
+				p.tracker.releaseBatchBilling(billingKey)
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errs
 }
 
 // GenerateVirtualKey is a helper function

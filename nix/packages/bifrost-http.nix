@@ -8,9 +8,9 @@
 let
   lib = pkgs.lib;
 
-  # Bifrost requires Go 1.26 (go.mod/go.work). Force Go 1.26 for buildGoModule.
+  # Bifrost requires Go 1.27 (go.mod/go.work). Force Go 1.27 for buildGoModule.
   buildGoModule = pkgs.callPackage "${inputs.nixpkgs}/pkgs/build-support/go/module.nix" {
-    go = pkgs.go_1_26 or pkgs.go;
+    go = pkgs.go_1_27 or pkgs.go;
   };
 
   transportsLocalReplaces = ''
@@ -37,7 +37,7 @@ buildGoModule {
 
   modRoot = "transports";
   subPackages = [ "bifrost-http" ];
-  vendorHash = "sha256-Ck1cwv/DYI9EXmp7U2ZSNXlU+Qok8BFn5bcN1Pv7Nmc=";
+  vendorHash = "sha256-FA3l6hh+tz3xZjQVQxMAe5iyHf0c/FKSF8AQ7J0enr8=";
 
   doCheck = false;
 

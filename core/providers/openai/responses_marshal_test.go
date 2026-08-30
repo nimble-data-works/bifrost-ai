@@ -79,6 +79,24 @@ func TestOpenAIResponsesRequest_MarshalJSON_ReasoningMaxTokensAbsent(t *testing.
 			},
 			description: "When Reasoning is nil, reasoning field should not appear in output",
 		},
+		{
+			name: "reasoning context and mode are preserved while max_tokens is dropped",
+			request: &OpenAIResponsesRequest{
+				Model: "gpt-5.6",
+				Input: OpenAIResponsesRequestInput{
+					OpenAIResponsesRequestInputStr: schemas.Ptr("test"),
+				},
+				ResponsesParameters: schemas.ResponsesParameters{
+					Reasoning: &schemas.ResponsesParametersReasoning{
+						Effort:    schemas.Ptr("max"),
+						Context:   schemas.Ptr("current_turn"),
+						Mode:      schemas.Ptr("pro"),
+						MaxTokens: schemas.Ptr(1000),
+					},
+				},
+			},
+			description: "reasoning.context and reasoning.mode should pass through to output",
+		},
 	}
 
 	for _, tt := range tests {
@@ -117,12 +135,63 @@ func TestOpenAIResponsesRequest_MarshalJSON_ReasoningMaxTokensAbsent(t *testing.
 							t.Error("reasoning.generate_summary should be present in output")
 						}
 					}
+					if tt.request.Reasoning.Context != nil {
+						if got, exists := reasoning["context"]; !exists || got != *tt.request.Reasoning.Context {
+							t.Errorf("reasoning.context = %v, want %q", got, *tt.request.Reasoning.Context)
+						}
+					}
+					if tt.request.Reasoning.Mode != nil {
+						if got, exists := reasoning["mode"]; !exists || got != *tt.request.Reasoning.Mode {
+							t.Errorf("reasoning.mode = %v, want %q", got, *tt.request.Reasoning.Mode)
+						}
+					}
 				}
 			} else if tt.request.Reasoning != nil {
 				// If reasoning is set, it should appear in JSON (unless all fields are nil/omitted)
 				if tt.request.Reasoning.Effort != nil || tt.request.Reasoning.Summary != nil || tt.request.Reasoning.GenerateSummary != nil {
 					t.Error("reasoning field should be present in JSON when Reasoning is set with non-nil fields")
 				}
+			}
+		})
+	}
+}
+
+func TestNormalizeOpenAIReasoningEffort(t *testing.T) {
+	tests := []struct {
+		name     string
+		model    string
+		effort   string
+		expected string
+	}{
+		{"preserves minimal for gpt-5", "gpt-5", "minimal", "minimal"},
+		{"preserves minimal for gpt-5-mini", "gpt-5-mini", "minimal", "minimal"},
+		{"preserves minimal for gpt-5-nano", "gpt-5-nano", "minimal", "minimal"},
+		{"maps minimal to low for gpt-5.4", "gpt-5.4", "minimal", "low"},
+		{"maps minimal to low for gpt-5.2", "gpt-5.2", "minimal", "low"},
+		{"maps minimal to low for gpt-5.6", "gpt-5.6", "minimal", "low"},
+		{"maps minimal to low for o3", "o3", "minimal", "low"},
+		{"maps minimal to low for o1", "o1", "minimal", "low"},
+		{"maps minimal to low for o4", "o4", "minimal", "low"},
+		{"maps minimal to low for gpt-oss", "gpt-oss", "minimal", "low"},
+		{"gpt-5.6 keeps max", "gpt-5.6", "max", "max"},
+		{"gpt-5.6 variant keeps max", "gpt-5.6-terra", "max", "max"},
+		{"gpt-5.6 keeps xhigh", "gpt-5.6", "xhigh", "xhigh"},
+		{"provider-prefixed gpt-5.6 keeps max", "openai/gpt-5.6", "max", "max"},
+		{"deepseek-v4 keeps max", "deepseek-v4", "max", "max"},
+		{"glm-5.2 keeps max", "glm-5.2", "max", "max"},
+		{"gpt-5.5 downgrades max to xhigh", "gpt-5.5", "max", "xhigh"},
+		{"gpt-5.2 downgrades max to xhigh", "gpt-5.2", "max", "xhigh"},
+		{"gpt-5.5 keeps xhigh", "gpt-5.5", "xhigh", "xhigh"},
+		{"gpt-5.1 downgrades max to high", "gpt-5.1", "max", "high"},
+		{"gpt-5.1 downgrades xhigh to high", "gpt-5.1", "xhigh", "high"},
+		{"standard effort passes through", "gpt-5.1", "medium", "medium"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			caps := schemas.ResolveModelCaps(schemas.OpenAI, tt.model)
+			if got := caps.NormalizeReasoningEffort(tt.effort, defaultEffortControl(tt.model)); got != tt.expected {
+				t.Errorf("model %q: NormalizeReasoningEffort(%q) = %q, want %q", tt.model, tt.effort, got, tt.expected)
 			}
 		})
 	}
@@ -331,7 +400,7 @@ func TestToOpenAIResponsesRequest_FireworksPreservesNativeFields(t *testing.T) {
 		},
 	}
 
-	request := ToOpenAIResponsesRequest(bifrostReq)
+	request := ToOpenAIResponsesRequest(nil, bifrostReq)
 	if request == nil {
 		t.Fatal("expected non-nil request")
 	}
@@ -728,6 +797,12 @@ func TestOpenAIResponsesRequest_MarshalJSON_StripsAnthropicToolFlags(t *testing.
 					},
 					ResponsesToolFunction: &schemas.ResponsesToolFunction{},
 				},
+				{
+					Type: schemas.ResponsesToolTypeCodeInterpreter,
+					ResponsesToolCodeInterpreter: &schemas.ResponsesToolCodeInterpreter{
+						Version: schemas.Ptr("code_execution_20260120"),
+					},
+				},
 			},
 		},
 	}
@@ -738,8 +813,8 @@ func TestOpenAIResponsesRequest_MarshalJSON_StripsAnthropicToolFlags(t *testing.
 	}
 	raw := string(jsonBytes)
 
-	// None of the five Anthropic-only tool keys must survive on the wire.
-	for _, key := range []string{`"cache_control"`, `"defer_loading"`, `"allowed_callers"`, `"input_examples"`, `"eager_input_streaming"`} {
+	// None of the Anthropic-only tool keys must survive on the wire.
+	for _, key := range []string{`"cache_control"`, `"defer_loading"`, `"allowed_callers"`, `"input_examples"`, `"eager_input_streaming"`, `"code_execution_version"`} {
 		if strings.Contains(raw, key) {
 			t.Errorf("OpenAI Responses serializer must strip %s; raw=%s", key, raw)
 		}
@@ -868,5 +943,217 @@ func TestOpenAIResponsesRequest_MarshalJSON_KeepsAllWhenAllSupported(t *testing.
 	}
 	if len(decoded.Tools) != 3 {
 		t.Errorf("expected 3 tools preserved, got %d", len(decoded.Tools))
+	}
+}
+
+// TestResponsesToolMessage_NamespaceRoundTrip verifies that the namespace field
+// on function_call items (returned by OpenAI when namespace tools are used) is
+// preserved through unmarshal → marshal without being dropped.
+func TestResponsesToolMessage_NamespaceRoundTrip(t *testing.T) {
+	raw := `{
+		"type": "function_call",
+		"id": "fc_abc123",
+		"call_id": "call_abc123",
+		"name": "get_app_state",
+		"namespace": "mcp__computer_use__",
+		"arguments": "{\"app\":\"Google Chrome\"}",
+		"status": "completed"
+	}`
+
+	var msg schemas.ResponsesMessage
+	if err := sonic.UnmarshalString(raw, &msg); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if msg.ResponsesToolMessage == nil {
+		t.Fatal("ResponsesToolMessage is nil after unmarshal")
+	}
+	if msg.ResponsesToolMessage.Namespace == nil {
+		t.Fatal("namespace field was dropped during unmarshal")
+	}
+	if *msg.ResponsesToolMessage.Namespace != "mcp__computer_use__" {
+		t.Fatalf("namespace mismatch: want %q, got %q", "mcp__computer_use__", *msg.ResponsesToolMessage.Namespace)
+	}
+
+	out, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	if !strings.Contains(string(out), `"namespace":"mcp__computer_use__"`) {
+		t.Fatalf("namespace not in marshaled output: %s", string(out))
+	}
+}
+
+// TestOpenAIResponsesRequest_MarshalJSON_CompactionSummaryStripped verifies that the
+// "summary" field is removed from a compaction input item (OpenAI rejects it as an
+// unknown parameter) while a sibling reasoning item keeps its summary array intact.
+func TestOpenAIResponsesRequest_MarshalJSON_CompactionSummaryStripped(t *testing.T) {
+	enc := "gAAAA-encrypted"
+	compactionType := schemas.ResponsesMessageTypeCompaction
+	reasoningType := schemas.ResponsesMessageTypeReasoning
+
+	input := OpenAIResponsesRequestInput{
+		OpenAIResponsesRequestInputArray: []schemas.ResponsesMessage{
+			{
+				// Compaction item: encrypted_content rides the embedded ResponsesReasoning,
+				// which would otherwise re-emit summary:null. summary must be stripped.
+				Type:               &compactionType,
+				ResponsesReasoning: &schemas.ResponsesReasoning{Summary: nil, EncryptedContent: &enc},
+			},
+			{
+				// Reasoning item: summary (even empty []) is required by OpenAI and must survive.
+				Type:               &reasoningType,
+				ResponsesReasoning: &schemas.ResponsesReasoning{Summary: []schemas.ResponsesReasoningSummary{}, EncryptedContent: &enc},
+			},
+		},
+	}
+
+	data, err := input.MarshalJSON()
+	if err != nil {
+		t.Fatalf("MarshalJSON returned error: %v", err)
+	}
+
+	var items []map[string]json.RawMessage
+	if err := json.Unmarshal(data, &items); err != nil {
+		t.Fatalf("failed to unmarshal serialized input: %v\n%s", err, string(data))
+	}
+	if len(items) != 2 {
+		t.Fatalf("expected 2 items, got %d: %s", len(items), string(data))
+	}
+
+	// Compaction item (index 0) must NOT carry a summary key.
+	if _, exists := items[0]["summary"]; exists {
+		t.Errorf("compaction item should not contain a summary field, got: %s", string(data))
+	}
+	if _, exists := items[0]["encrypted_content"]; !exists {
+		t.Errorf("compaction item should retain encrypted_content, got: %s", string(data))
+	}
+
+	// Reasoning item (index 1) must retain its summary array.
+	rawSummary, exists := items[1]["summary"]
+	if !exists {
+		t.Errorf("reasoning item should retain its summary field, got: %s", string(data))
+	} else if string(rawSummary) != "[]" {
+		t.Errorf("reasoning item summary should be [], got: %s", string(rawSummary))
+	}
+}
+
+// TestOpenAICompactionRequest_MarshalJSON_Input guards against the `input` union
+// serializing as a JSON object (which /v1/responses/compact rejects with
+// "Invalid type for 'input': expected a string, but got an object instead").
+func TestOpenAICompactionRequest_MarshalJSON_Input(t *testing.T) {
+	tests := []struct {
+		name    string
+		request *OpenAICompactionRequest
+		assert  func(t *testing.T, m map[string]interface{})
+	}{
+		{
+			name: "empty input is omitted (previous_response_id-only compaction)",
+			request: &OpenAICompactionRequest{
+				Model:              "gpt-5",
+				PreviousResponseID: schemas.Ptr("resp_123"),
+			},
+			assert: func(t *testing.T, m map[string]interface{}) {
+				if v, ok := m["input"]; ok {
+					t.Errorf("input should be omitted when empty, got: %#v", v)
+				}
+			},
+		},
+		{
+			name: "string input serializes as a bare string",
+			request: &OpenAICompactionRequest{
+				Model: "gpt-5",
+				Input: OpenAIResponsesRequestInput{OpenAIResponsesRequestInputStr: schemas.Ptr("hello")},
+			},
+			assert: func(t *testing.T, m map[string]interface{}) {
+				if s, ok := m["input"].(string); !ok || s != "hello" {
+					t.Errorf("input should be the string %q, got: %#v", "hello", m["input"])
+				}
+			},
+		},
+		{
+			name: "array input serializes as an array",
+			request: &OpenAICompactionRequest{
+				Model: "gpt-5",
+				Input: OpenAIResponsesRequestInput{OpenAIResponsesRequestInputArray: []schemas.ResponsesMessage{{
+					Role:    schemas.Ptr(schemas.ResponsesInputMessageRoleUser),
+					Content: &schemas.ResponsesMessageContent{ContentStr: schemas.Ptr("hi")},
+				}}},
+			},
+			assert: func(t *testing.T, m map[string]interface{}) {
+				if _, ok := m["input"].([]interface{}); !ok {
+					t.Errorf("input should be an array, got: %#v", m["input"])
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			jsonBytes, err := tt.request.MarshalJSON()
+			if err != nil {
+				t.Fatalf("MarshalJSON failed: %v", err)
+			}
+			var m map[string]interface{}
+			if err := sonic.Unmarshal(jsonBytes, &m); err != nil {
+				t.Fatalf("unmarshal failed: %v", err)
+			}
+			// The regression: input must never be a JSON object.
+			if obj, ok := m["input"].(map[string]interface{}); ok {
+				t.Fatalf("input serialized as an object (the bug): %v", obj)
+			}
+			tt.assert(t, m)
+		})
+	}
+}
+
+// TestEffortPredicatesAgainstCatalogIDs pins the three effort predicates against
+// model IDs as they actually appear in the datasheet. bareModelLower strips only
+// one leading segment, so region and vendor namespaces survive ("azure/eu/gpt-5.2"
+// → "eu/gpt-5.2"); the xhigh/max needles are matched as substrings for that
+// reason, while "minimal" needs a boundary check because "gpt-5" is a literal
+// prefix of every dot-revision that dropped it.
+func TestEffortPredicatesAgainstCatalogIDs(t *testing.T) {
+	cases := []struct {
+		model               string
+		minimal, xhigh, max bool
+	}{
+		// original trio: minimal only
+		{"gpt-5", true, false, false},
+		{"gpt-5-mini", true, false, false},
+		{"gpt-5-nano", true, false, false},
+		{"gpt-5-2025-08-07", true, false, false},
+		{"gpt-5-mini-2025-08-07", true, false, false},
+		{"azure/gpt-5", true, false, false},
+		{"azure/eu/gpt-5-2025-08-07", true, false, false},
+		{"databricks/databricks-gpt-5", true, false, false},
+		// trio variants that never had minimal
+		{"gpt-5-codex", false, false, false},
+		{"gpt-5-pro", false, false, false},
+		{"gpt-5-chat-latest", false, false, false},
+		{"gpt-5-search-api", false, false, false},
+		// dot-revisions: no minimal; xhigh from 5.2
+		{"gpt-5.1", false, false, false},
+		{"gpt-5.2", false, true, false},
+		{"azure/eu/gpt-5.2", false, true, false},
+		{"gmi/openai/gpt-5.2", false, true, false},
+		{"gpt-5.3-codex", false, true, false},
+		{"gpt-5.4", false, true, false},
+		{"gpt-5.6-terra", false, true, true},
+		{"openai.gpt-5.6-sol", false, true, true},
+		// non-gpt families
+		{"deepseek-v4-pro", false, false, true},
+		{"glm-5.2", false, false, true},
+		{"gpt-4o", false, false, false},
+	}
+	for _, c := range cases {
+		if got := acceptsMinimalEffort(c.model); got != c.minimal {
+			t.Errorf("minimal(%q) = %v, want %v", c.model, got, c.minimal)
+		}
+		if got := acceptsXHighEffort(c.model); got != c.xhigh {
+			t.Errorf("xhigh(%q) = %v, want %v", c.model, got, c.xhigh)
+		}
+		if got := acceptsMaxEffort(c.model); got != c.max {
+			t.Errorf("max(%q) = %v, want %v", c.model, got, c.max)
+		}
 	}
 }

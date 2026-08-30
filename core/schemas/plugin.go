@@ -5,6 +5,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"time"
 )
 
 // PluginStatus constants
@@ -170,12 +171,26 @@ func ReleaseHTTPResponse(resp *HTTPResponse) {
 // PostHooks are executed in the reverse order of PreHooks.
 //
 // Execution order:
-// 1. HTTPTransportPreHook (HTTP transport only, executed in registration order)
-// 2. PreLLMHook (executed in registration order)
-// 3. Provider call
-// 4. PostLLMHook (executed in reverse order of PreHooks)
-// 5. HTTPTransportPostHook (HTTP transport only, executed in reverse order)
-// 5a. HTTPTransportStreamChunkHook (for streaming responses, called per-chunk in reverse order)
+// 0. HTTPTransportPreAuthHook (HTTP transport only, once per request, executed in registration order,
+//    before the transport's authentication middlewares)
+// 1. HTTPTransportPreHook (HTTP transport only, once per request, executed in registration order,
+//    after the transport's authentication middlewares)
+// 2. PreRequestHook (once per request, executed in registration order)
+// 3. PreLLMHook (executed in registration order, runs again on each fallback attempt)
+// 4. Provider call
+// 5. PostLLMHook (executed in reverse order of PreHooks, runs on each fallback attempt)
+// 6. HTTPTransportPostHook (HTTP transport only, once per request, executed in reverse order)
+// 6a. HTTPTransportStreamChunkHook (for streaming responses, called per-chunk in reverse order)
+//
+// Per-request vs per-attempt phases:
+// - HTTPTransportPreAuthHook, HTTPTransportPreHook, PreRequestHook, HTTPTransportPostHook run
+//   ONCE per top-level request.
+// - PreLLMHook, PostLLMHook run ONCE PER ATTEMPT: the primary provider call, plus once per
+//   fallback attempt. Mutations a PreLLMHook makes to the request only carry to later
+//   fallbacks where prepareFallbackRequest happens to share pointers (shallow copy) —
+//   visibility across fallbacks is incidental. PreRequestHook is the explicit phase whose
+//   mutations are committed to the request before any fan-out and are observed by every
+//   subsequent plugin, every PreLLMHook invocation, the provider call, and every fallback.
 //
 // Common use cases: rate limiting, caching, logging, monitoring, request transformation, governance.
 //
@@ -208,7 +223,40 @@ type BasePlugin interface {
 type HTTPTransportPlugin interface {
 	BasePlugin
 
-	// HTTPTransportPreHook is called at the HTTP transport layer before requests enter Bifrost core.
+	// HTTPTransportPreAuthHook is called at the HTTP transport layer before the transport's
+	// authentication middlewares run, so mutations made here are visible to authentication.
+	// Implement it with a body only when the plugin's job is to supply or translate the
+	// credentials authentication reads — deriving a virtual key from an upstream identity
+	// header, say. Every other kind of work belongs in HTTPTransportPreHook, which runs after
+	// authentication and can therefore see the resolved caller identity. Plugins with nothing
+	// to do before authentication return (nil, nil).
+	// Only invoked when using HTTP transport (bifrost-http), not when using Bifrost as a Go SDK
+	// directly. Like the other transport hooks it takes serializable types; native .so plugins
+	// join the phase by exporting an HTTPTransportPreAuthHook symbol.
+	//
+	// req carries the same fields HTTPTransportPreHook receives — Method, Path, Headers, Query,
+	// PathParams and Body — and the same mutations apply, so moving a hook between the two
+	// phases is a rename. Note the cost: the body is snapshotted before the caller is known, so
+	// a request authentication goes on to reject has already been copied.
+	//
+	// Mutating Method or Path is rejected (the request is failed with 409) — routing has
+	// already been resolved by the time this runs.
+	//
+	// This hook has no post-hook counterpart: HTTPTransportPostHook pairs with
+	// HTTPTransportPreHook, and a request rejected by authentication runs neither. A plugin
+	// that must observe every request, including rejected ones, should not rely on this phase
+	// for its bookkeeping.
+	//
+	// Return values:
+	// - (nil, nil): Continue to authentication, request modifications are applied
+	// - (*HTTPResponse, nil): Short-circuit with this response, skip authentication and the handler
+	// - (nil, error): Short-circuit with error response
+	HTTPTransportPreAuthHook(ctx *BifrostContext, req *HTTPRequest) (*HTTPResponse, error)
+
+	// HTTPTransportPreHook is called at the HTTP transport layer before requests enter Bifrost core,
+	// after the transport has authenticated the request — so the resolved caller identity is already
+	// on ctx. A plugin that needs to run BEFORE authentication (typically to supply the credentials
+	// authentication reads) belongs in HTTPTransportPreAuthHook instead.
 	// It receives a serializable HTTPRequest and allows plugins to modify it in-place.
 	// Only invoked when using HTTP transport (bifrost-http), not when using Bifrost as a Go SDK directly.
 	// Works with both native .so plugins and WASM plugins due to serializable types.
@@ -254,8 +302,37 @@ type HTTPTransportPlugin interface {
 	HTTPTransportStreamChunkHook(ctx *BifrostContext, req *HTTPRequest, chunk *BifrostStreamChunk) (*BifrostStreamChunk, error)
 }
 
+// StreamInterceptionError carries a structured client error when an HTTP stream plugin terminates a stream.
+type StreamInterceptionError struct {
+	BifrostError *BifrostError
+}
+
+// Error returns the best available client message for callers that only understand Go errors.
+func (e *StreamInterceptionError) Error() string {
+	if e != nil && e.BifrostError != nil && e.BifrostError.Error != nil && e.BifrostError.Error.Message != "" {
+		return e.BifrostError.Error.Message
+	}
+	return "stream interception failed"
+}
+
 type LLMPlugin interface {
 	BasePlugin
+
+	// PreRequestHook is called once per top-level request, after HTTPTransportPreHook and before
+	// PreLLMHook. It is the canonical phase for deciding which provider/model/fallbacks the
+	// request should be sent to. Plugins are free to mutate any field on req (Provider, Model,
+	// Fallbacks, Input, Params, Tools, ...) — unlike PreLLMHook, mutations made here are
+	// committed to the request and are observed by all subsequent plugins, the provider call,
+	// and every fallback attempt.
+	//
+	// Error semantics match PreLLMHook: a non-nil error is non-blocking — it is logged as a
+	// warning, the request continues, and the pipeline moves on to the next plugin. PreRequestHook
+	// CANNOT abort the request via error return. Plugins that need to gate or reject a request
+	// (e.g., authorization, content policy) must do so in HTTPTransportPreHook or via a
+	// short-circuit response in PreLLMHook — not by returning an error here.
+	//
+	// Plugins that don't participate in routing should return nil.
+	PreRequestHook(ctx *BifrostContext, req *BifrostRequest) error
 
 	PreLLMHook(ctx *BifrostContext, req *BifrostRequest) (*BifrostRequest, *LLMPluginShortCircuit, error)
 	PostLLMHook(ctx *BifrostContext, resp *BifrostResponse, bifrostErr *BifrostError) (*BifrostResponse, *BifrostError, error)
@@ -266,6 +343,47 @@ type MCPPlugin interface {
 
 	PreMCPHook(ctx *BifrostContext, req *BifrostMCPRequest) (*BifrostMCPRequest, *MCPPluginShortCircuit, error)
 	PostMCPHook(ctx *BifrostContext, resp *BifrostMCPResponse, bifrostErr *BifrostError) (*BifrostMCPResponse, *BifrostError, error)
+}
+
+// MCPConnectionPlugin is an optional, typed extension interface for handling MCP
+// Connect events. Connect is morally separate from the other MCP lifecycle ops
+// (Ping/ListTools/ExecuteTool) — it establishes the transport before a usable
+// client exists, and carries transport-level inputs (URL, headers, stdio args)
+// that don't apply post-connection. Plugins implementing this interface receive
+// Connect events via the typed methods; their generic PreMCPHook/PostMCPHook
+// (if also implemented) is NOT called for Connect requests.
+//
+// Plugins registered via MCPPlugins must still satisfy MCPPlugin. To write a
+// plugin that only handles Connect events, embed MCPPluginNoOpHooks for free
+// no-op implementations of the generic Pre/PostMCPHook.
+//
+// NOTE (backwards compat): keeping the Connect hooks on a separate optional
+// interface — and the MCPPluginNoOpHooks helper — is purely a backwards-compat
+// shim so existing MCPPlugin implementations don't break with the addition of
+// Connect hooks. In a future major release these two methods will move onto
+// MCPPlugin directly and every MCP plugin will be required to implement them.
+type MCPConnectionPlugin interface {
+	MCPPlugin
+
+	PreMCPConnectionHook(ctx *BifrostContext, req *BifrostMCPConnectRequest) (*BifrostMCPConnectRequest, *MCPConnectionShortCircuit, error)
+	PostMCPConnectionHook(ctx *BifrostContext, resp *BifrostMCPConnectResponse, bifrostErr *BifrostError) (*BifrostMCPConnectResponse, *BifrostError, error)
+}
+
+// MCPPluginNoOpHooks provides no-op implementations of PreMCPHook and PostMCPHook.
+// Embed this in plugins that only want to implement an extension interface
+// (e.g. MCPConnectionPlugin) and don't need to observe the generic hook surface.
+//
+// The plugin must still provide its own GetName and Cleanup (from BasePlugin).
+type MCPPluginNoOpHooks struct{}
+
+// PreMCPHook returns the request unchanged with no short-circuit.
+func (MCPPluginNoOpHooks) PreMCPHook(_ *BifrostContext, req *BifrostMCPRequest) (*BifrostMCPRequest, *MCPPluginShortCircuit, error) {
+	return req, nil, nil
+}
+
+// PostMCPHook returns the response and error unchanged.
+func (MCPPluginNoOpHooks) PostMCPHook(_ *BifrostContext, resp *BifrostMCPResponse, bifrostErr *BifrostError) (*BifrostMCPResponse, *BifrostError, error) {
+	return resp, bifrostErr, nil
 }
 
 // Plugin placement constants control where custom plugins execute relative to built-in plugins.
@@ -288,6 +406,35 @@ type PluginConfig struct {
 	Config    any              `json:"config,omitempty"`
 	Placement *PluginPlacement `json:"placement,omitempty"` // "pre_builtin" or "post_builtin". Default: "post_builtin"
 	Order     *int             `json:"order,omitempty"`     // Position within placement group. Lower = earlier. Default: 0
+
+	// SemaphoreSize caps concurrent in-flight Inject calls the tracer will send this
+	// plugin, if it implements ObservabilityPlugin. Generic (like Enabled) rather than
+	// part of each plugin's own Config, since the tracer holds one semaphore per plugin
+	// regardless of that plugin's internal shape. Zero/unset falls back to the tracer's
+	// default (10000). Ignored by plugins that don't implement ObservabilityPlugin.
+	SemaphoreSize *int `json:"semaphore_size,omitempty"`
+	// InjectTimeout bounds a single Inject call, as a Go duration string (e.g. "5s").
+	// Generic for the same reason as SemaphoreSize. Zero/unset falls back to the
+	// tracer's default (5s). Ignored by plugins that don't implement ObservabilityPlugin.
+	InjectTimeout *string `json:"inject_timeout,omitempty"`
+}
+
+// ConfigMarshallerPlugin is optionally implemented by plugins that need custom
+// config serialization. If a loaded plugin implements this interface, the server
+// calls MarshalConfigForStorage before writing config to the DB, and RedactConfig
+// when building API responses. Plugins that don't implement it are passed through
+// unchanged — no registration or factory required.
+type ConfigMarshallerPlugin interface {
+	BasePlugin
+
+	// MarshalConfigForStorage converts the raw config map (as received from the API)
+	// into the canonical DB-storage format (e.g. *SecretVar fields as plain strings).
+	MarshalConfigForStorage(config map[string]any) (map[string]any, error)
+	// RedactConfig converts a stored config map into the API-response format,
+	// masking sensitive literal values.
+	// Returns an error if the config cannot be safely redacted; callers must not
+	// return the raw map on error (fail-closed).
+	RedactConfig(config map[string]any) (map[string]any, error)
 }
 
 // ObservabilityPlugin is an interface for plugins that receive completed traces
@@ -316,12 +463,41 @@ type ObservabilityPlugin interface {
 	// - Send the trace to the backend (can be async, but see retention note below)
 	// - Handle errors gracefully (log and continue)
 	//
-	// The context passed is a fresh background context, not the request context.
+	// The context passed is derived from a fresh background context (not the request
+	// context), bounded by the plugin's inject timeout (see ObservabilityLimits).
+	// Implementations that perform network I/O should propagate ctx into their client
+	// calls so a hung backend is actually unblocked when the timeout fires, rather than
+	// leaking the goroutine and its concurrency-budget slot indefinitely.
 	//
 	// Retention: implementations MUST NOT retain the *Trace pointer after Inject
-	// returns. The caller releases the trace back to a sync.Pool immediately after
-	// Inject completes, so any background goroutine that still references it will
-	// race with pool reuse. If a plugin needs to forward the trace asynchronously,
-	// it must copy the data it needs before returning.
+	// returns. The caller releases the underlying trace back to a sync.Pool
+	// immediately after Inject completes. If a plugin needs to forward the trace
+	// asynchronously, it must copy the data it needs before returning.
 	Inject(ctx context.Context, trace *Trace) error
+}
+
+// ObservabilityLimits configures how the tracer bounds a single observability plugin's
+// Inject calls: how many may run concurrently, and how long any one call is allowed to take.
+// Resolved from the plugin's generic PluginConfig.SemaphoreSize/InjectTimeout — plugins
+// themselves have no say in this, the same way they don't decide their own Enabled state.
+type ObservabilityLimits struct {
+	// SemaphoreSize caps concurrent in-flight Inject calls for this plugin. A trace is
+	// dropped for this plugin (not process-wide) when the cap is already saturated.
+	// Zero/unset falls back to the tracer's default (10000).
+	SemaphoreSize int
+	// InjectTimeout bounds a single Inject call. Zero/unset falls back to the tracer's
+	// default (5s).
+	InjectTimeout time.Duration
+}
+
+// OverheadSpanConsumer is an optional interface an ObservabilityPlugin may implement
+// to opt into receiving the internal overhead-breakdown spans (see
+// IsOverheadBreakdownSpan). By default those spans are stripped from the trace before
+// it reaches a connector, so they feed the log-detail overhead breakdown without
+// inflating span volume in OTEL/Datadog/etc. The logging plugin implements this and
+// returns true because it computes the breakdown from those spans; connectors that do
+// not implement it receive the stripped trace. Type-asserted by the tracer, so no
+// change is required of existing plugins.
+type OverheadSpanConsumer interface {
+	ConsumesOverheadSpans() bool
 }

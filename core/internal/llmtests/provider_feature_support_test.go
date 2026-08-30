@@ -1,6 +1,7 @@
 package llmtests
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -11,7 +12,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestProviderToolValidation verifies that unsupported tools are rejected per provider
+// TestProviderToolValidation verifies that unsupported tools are rejected per provider.
+//
+// This covers the provider-level gate only. Bedrock's web_search and
+// code_interpreter pass it for any model via the WebSearchNova / CodeExecNova
+// carve-outs, because Bedrock serves them as nova_grounding and
+// nova_code_interpreter system tools. The model-level gate lives in the
+// converters, which call convertToNovaSystemTool and drop the tool when
+// IsNova2Model is false — so a Bedrock Claude request passes here and is
+// dropped there. Both stages append to the same list, merged onto
+// BifrostContextKeyDroppedUnsupportedTools, so the caller sees one answer
+// regardless of which stage dropped it. The model below therefore only has to
+// be a valid Anthropic-family name; it does not steer these expectations.
 func TestProviderToolValidation(t *testing.T) {
 	t.Parallel()
 
@@ -97,13 +109,11 @@ func TestProviderToolValidation(t *testing.T) {
 			tools:    []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeToolSearch}},
 		},
 
-		// ── Bedrock (no web_search, web_fetch, code_exec, MCP) ──
+		// ── Bedrock (web_search + code_interpreter supported via nova tools; web_fetch + MCP not) ──
 		{
-			name:      "Bedrock/web_search_rejected",
-			provider:  schemas.Bedrock,
-			tools:     []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeWebSearch}},
-			expectErr: true,
-			errSubstr: "web_search",
+			name:     "Bedrock/web_search_allowed",
+			provider: schemas.Bedrock,
+			tools:    []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeWebSearch}},
 		},
 		{
 			name:      "Bedrock/web_fetch_rejected",
@@ -113,11 +123,9 @@ func TestProviderToolValidation(t *testing.T) {
 			errSubstr: "web_fetch",
 		},
 		{
-			name:      "Bedrock/code_interpreter_rejected",
-			provider:  schemas.Bedrock,
-			tools:     []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeCodeInterpreter}},
-			expectErr: true,
-			errSubstr: "code_interpreter",
+			name:     "Bedrock/code_interpreter_allowed",
+			provider: schemas.Bedrock,
+			tools:    []schemas.ResponsesTool{{Type: schemas.ResponsesToolTypeCodeInterpreter}},
 		},
 		{
 			name:      "Bedrock/mcp_rejected",
@@ -223,13 +231,13 @@ func TestProviderToolValidation(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			err := anthropic.ValidateToolsForProvider(tt.tools, tt.provider)
+			caps := schemas.ResolveModelCaps(tt.provider, "claude-sonnet-4-5")
+			_, dropped := anthropic.ValidateResponsesToolsForProvider(tt.tools, caps)
 			if tt.expectErr {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tt.errSubstr)
-				assert.Contains(t, err.Error(), string(tt.provider))
+				require.NotEmpty(t, dropped)
+				assert.Contains(t, strings.Join(dropped, ","), tt.errSubstr)
 			} else {
-				assert.NoError(t, err)
+				assert.Empty(t, dropped)
 			}
 		})
 	}
@@ -769,15 +777,15 @@ func TestProviderAnthropicRequestPipeline(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name                    string
-		provider                schemas.ModelProvider
-		model                   string
-		tools                   []schemas.ResponsesTool
-		expectConversionErr     bool
-		errSubstr               string
-		expectedWebSearchType   string // expected web_search tool type after conversion
-		expectedBetaHeaders     []string
-		unexpectedBetaHeaders   []string
+		name                  string
+		provider              schemas.ModelProvider
+		model                 string
+		tools                 []schemas.ResponsesTool
+		expectToolDropped     bool
+		errSubstr             string
+		expectedWebSearchType string // expected web_search tool type after conversion
+		expectedBetaHeaders   []string
+		unexpectedBetaHeaders []string
 	}{
 		// ── Vertex: web_search with filters → basic version, no dynamic headers ──
 		{
@@ -815,8 +823,8 @@ func TestProviderAnthropicRequestPipeline(t *testing.T) {
 			tools: []schemas.ResponsesTool{
 				{Type: schemas.ResponsesToolTypeWebFetch, ResponsesToolWebFetch: &schemas.ResponsesToolWebFetch{}},
 			},
-			expectConversionErr: true,
-			errSubstr:           "web_fetch",
+			expectToolDropped: true,
+			errSubstr:         "web_fetch",
 		},
 		// ── Anthropic: web_search 4.6 gets dynamic filtering ──
 		{
@@ -856,13 +864,11 @@ func TestProviderAnthropicRequestPipeline(t *testing.T) {
 		},
 		// ── Bedrock: web_search rejected ──
 		{
-			name:     "Bedrock/web_search_rejected_in_pipeline",
+			name:     "Bedrock/web_search_allowed_in_pipeline",
 			provider: schemas.Bedrock,
 			tools: []schemas.ResponsesTool{
 				{Type: schemas.ResponsesToolTypeWebSearch, ResponsesToolWebSearch: &schemas.ResponsesToolWebSearch{}},
 			},
-			expectConversionErr: true,
-			errSubstr:           "web_search",
 		},
 		// ── Bedrock: computer_use with structured outputs → correct headers ──
 		{
@@ -893,12 +899,13 @@ func TestProviderAnthropicRequestPipeline(t *testing.T) {
 			}
 
 			// Step 1: Validate tools for provider
-			if valErr := anthropic.ValidateToolsForProvider(tt.tools, tt.provider); valErr != nil {
-				if tt.expectConversionErr {
-					assert.Contains(t, valErr.Error(), tt.errSubstr)
+			if _, dropped := anthropic.ValidateResponsesToolsForProvider(tt.tools,
+				schemas.ResolveModelCaps(tt.provider, model)); len(dropped) > 0 {
+				if tt.expectToolDropped {
+					assert.Contains(t, strings.Join(dropped, ","), tt.errSubstr)
 					return
 				}
-				t.Fatalf("unexpected validation error: %v", valErr)
+				t.Fatalf("unexpected dropped tools: %v", dropped)
 			}
 
 			// Step 2: Convert bifrost request → anthropic request
@@ -914,11 +921,6 @@ func TestProviderAnthropicRequestPipeline(t *testing.T) {
 			}
 
 			result, err := anthropic.ToAnthropicResponsesRequest(ctx, bifrostReq)
-			if tt.expectConversionErr {
-				require.Error(t, err)
-				assert.Contains(t, err.Error(), tt.errSubstr)
-				return
-			}
 			require.NoError(t, err)
 			require.NotNil(t, result)
 
@@ -1000,13 +1002,30 @@ func TestProviderFeatureMapCompleteness(t *testing.T) {
 
 		// Bedrock specifics
 		if provider == schemas.Bedrock {
-			assert.False(t, features.WebSearch, "Bedrock should NOT support WebSearch")
+			assert.False(t, features.WebSearch, "Bedrock should NOT support WebSearch in Chat/Converse path")
+			assert.True(t, features.WebSearchNova, "Bedrock should support WebSearch via nova_grounding (Responses path)")
 			assert.False(t, features.WebFetch, "Bedrock should NOT support WebFetch")
-			assert.False(t, features.CodeExecution, "Bedrock should NOT support CodeExecution")
+			assert.False(t, features.CodeExecution, "Bedrock should NOT support CodeExecution in Chat/Converse path")
+			assert.True(t, features.CodeExecNova, "Bedrock should support CodeExecution via nova_code_interpreter (Responses path)")
 			assert.False(t, features.MCP, "Bedrock should NOT support MCP")
 			assert.True(t, features.StructuredOutputs, "Bedrock should support StructuredOutputs")
 			assert.True(t, features.Compaction, "Bedrock should support Compaction")
 			assert.True(t, features.ComputerUse, "Bedrock should support ComputerUse")
+			// ToolSearch is a SERVER-side tool, not a client-side one, so it does
+			// not belong in the blanket group below. AWS restricts server-side
+			// tool search to InvokeModel/InvokeModelWithResponseStream and never
+			// exposes it on Converse, which is the only API Bifrost's Bedrock
+			// provider uses for tool-bearing requests — so it can never work
+			// end-to-end here. Cite: "On Amazon Bedrock, server-side tool search
+			// is available only through the InvokeModel API, not the Converse
+			// API." (platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool)
+			assert.False(t, features.ToolSearch, "Bedrock should NOT support ToolSearch (Converse cannot run it)")
+		}
+
+		// ToolSearch is server-side and gated per provider: available on the
+		// Claude API, Vertex and Azure, but not on classic Bedrock (see above).
+		if provider != schemas.Bedrock {
+			assert.True(t, features.ToolSearch, "%s should support ToolSearch", provider)
 		}
 
 		// All providers should support client-side tools
@@ -1014,7 +1033,6 @@ func TestProviderFeatureMapCompleteness(t *testing.T) {
 		assert.True(t, features.Bash, "%s should support Bash", provider)
 		assert.True(t, features.Memory, "%s should support Memory", provider)
 		assert.True(t, features.TextEditor, "%s should support TextEditor", provider)
-		assert.True(t, features.ToolSearch, "%s should support ToolSearch", provider)
 	}
 }
 
@@ -1256,7 +1274,8 @@ func TestRawBodyToolVersionRemapping(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			result, err := anthropic.RemapRawToolVersionsForProvider([]byte(tt.inputJSON), tt.provider)
+			model := providerUtils.GetJSONField([]byte(tt.inputJSON), "model").String()
+			result, err := anthropic.RemapRawToolVersionsForProvider([]byte(tt.inputJSON), tt.provider, model)
 
 			if tt.expectErr {
 				require.Error(t, err)
